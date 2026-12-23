@@ -20,6 +20,10 @@ import {
   llmRunner,
   createGovernedNotifier,
   installGitHook,
+  createJobFromTemplate,
+  listTemplates,
+  exportJobs,
+  importJobs,
   removeGitHook,
   resolveRepoRoot,
   validateJob,
@@ -127,6 +131,9 @@ function usage(): void {
       "  status                              汇总状态与心跳",
       "  add <file.yaml>                     校验并纳入任务目录",
       "  new-loop --every 3m --verify \"cmd\" --max 8 <prompt>",
+      "  new [--template <name>] [--id <id>] [--list]  从内置模板创建任务",
+      "  export --out <dir> [--raw]         导出任务（默认脱敏，不可回灌）",
+      "  import <dir>                        导入任务（同名跳过）",
       "  run <job-id> [--dry]                立即执行（--dry 不执行副作用）",
       "  logs <job-id> [limit]               运行历史与步骤",
       "  usage [--by job|day] [--days 7] [--tz <zone>] [--json]  用量报表（tokens，不是成本）",
@@ -286,6 +293,69 @@ async function cmdExplain(expr: string, zone?: string): Promise<number> {
     process.stderr.write(`无法解析：${(error as Error).message}\n`);
     return 2;
   }
+}
+
+async function cmdNew(rest: string[], store: Store, now: number): Promise<number> {
+  const { positional, flags } = parseFlags(rest);
+  if (flags.list === true || positional.length === 0) {
+    process.stdout.write("可用模板：\n");
+    for (const template of listTemplates()) {
+      process.stdout.write(`  ${template.name.padEnd(18)}${template.title} — ${template.description}\n`);
+    }
+    return positional.length === 0 ? 0 : 0;
+  }
+  const templateName = positional[0] ?? "";
+  const id = typeof flags.id === "string" ? flags.id : `${templateName}-${Date.now().toString(36)}`;
+  try {
+    const job = createJobFromTemplate(templateName, id);
+    if (existsSync(join(JOBS_DIR, `${job.id}.yaml`))) {
+      process.stderr.write(`已存在同 id 任务：${job.id}（请用 --id 指定新 id）\n`);
+      return 3;
+    }
+    const saved = saveJobFile(JOBS_DIR, job);
+    store.upsertJob(job, jobToYaml(job), computeNextDue(job, now), now);
+    process.stdout.write(`已创建 ${job.id}（模板 ${templateName}）→ ${saved}\n`);
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${(error as Error).message}\n`);
+    return 1;
+  }
+}
+
+async function cmdExport(rest: string[]): Promise<number> {
+  const { flags } = parseFlags(rest);
+  const outDir = typeof flags.out === "string" ? flags.out : join(process.cwd(), "pulse-export");
+  const raw = flags.raw === true;
+  const { jobs, errors } = loadJobs();
+  if (errors.length > 0) {
+    for (const error of errors) process.stderr.write(`跳过无效任务 ${error.path}: ${error.errors.join("; ")}\n`);
+  }
+  try {
+    const result = exportJobs(jobs, outDir, raw);
+    process.stdout.write(`已导出 ${result.written.length} 个任务到 ${result.outDir}${result.masked ? "（脱敏；不可回灌，回灌请用 --raw）" : "（含真值，勿入 git）"}\n`);
+    return 0;
+  } catch (error) {
+    process.stderr.write(`${(error as Error).message}\n`);
+    return 1;
+  }
+}
+
+async function cmdImport(rest: string[], store: Store, now: number): Promise<number> {
+  const { positional } = parseFlags(rest);
+  const dir = positional[0];
+  if (!dir) {
+    process.stderr.write("用法：pulse import <dir>\n");
+    return 2;
+  }
+  const existing = new Set(loadJobs().jobs.map((job) => job.id));
+  const result = importJobs(dir, existing, (job) => {
+    saveJobFile(JOBS_DIR, job);
+    store.upsertJob(job, jobToYaml(job), computeNextDue(job, now), now);
+  });
+  process.stdout.write(`导入 ${result.imported.length} 个；跳过 ${result.skipped.length} 个；错误 ${result.errors.length} 个\n`);
+  for (const skip of result.skipped) process.stdout.write(`  跳过 ${skip.id}：${skip.reason}\n`);
+  for (const error of result.errors) process.stdout.write(`  错误 ${error.path}：${error.errors.join("; ")}\n`);
+  return result.errors.length > 0 ? 1 : 0;
 }
 
 async function cmdDaemon(rest: string[]): Promise<number> {
@@ -581,6 +651,12 @@ async function main(argv: string[]): Promise<number> {
       case "daemon":
         store.close();
         return await cmdDaemon(rest);
+      case "new":
+        return await cmdNew(rest, store, now);
+      case "export":
+        return await cmdExport(rest);
+      case "import":
+        return await cmdImport(rest, store, now);
       case "hook": {
         const { positional, flags } = parseFlags(rest);
         const action = positional[0] ?? "install";

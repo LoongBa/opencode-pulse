@@ -46,15 +46,12 @@ export const DISPLAY_MASK = "{{PULSE_MASKED}}";
 
 export function maskWebhookUrl(raw: string): string {
   try {
-    const url = new URL(raw);
-    const segments = url.pathname.split("/").filter((item) => item.length > 0);
-    if (segments.length > 0) segments[segments.length - 1] = DISPLAY_MASK;
-    url.pathname = `/${segments.join("/")}`;
-    if (url.search) {
-      const keys = [...url.searchParams.keys()];
-      for (const key of keys) url.searchParams.set(key, DISPLAY_MASK);
-    }
-    return url.toString();
+    new URL(raw);
+    const withoutQuery = raw.split("?")[0] ?? raw;
+    const withoutHash = withoutQuery.split("#")[0] ?? withoutQuery;
+    const slash = withoutHash.lastIndexOf("/");
+    if (slash < 0) return DISPLAY_MASK;
+    return `${withoutHash.slice(0, slash + 1)}${DISPLAY_MASK}`;
   } catch {
     return DISPLAY_MASK;
   }

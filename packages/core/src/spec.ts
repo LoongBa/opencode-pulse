@@ -427,6 +427,10 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   if (dedupeWindowMin !== undefined && (dedupeWindowMin < 1 || dedupeWindowMin > 1440)) {
     errors.push("delivery.dedupeWindowMin 必须在 1-1440");
   }
+  const ackReminderMin = asNumber(deliveryRaw.ackReminderMin);
+  if (ackReminderMin !== undefined && (ackReminderMin < 1 || ackReminderMin > 1440)) {
+    errors.push("delivery.ackReminderMin 必须在 1-1440");
+  }
   const digestEveryMin = asNumber(deliveryRaw.digestEveryMin);
   if (digestEveryMin !== undefined && (digestEveryMin < 1 || digestEveryMin > 1440)) {
     errors.push("delivery.digestEveryMin 必须在 1-1440");
@@ -510,6 +514,7 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
       silentOnNoop: asBoolean(deliveryRaw.silentOnNoop) ?? true,
       quietHours,
       dedupeWindowMin,
+      ackReminderMin,
       digestEveryMin,
       channels,
       webhook,

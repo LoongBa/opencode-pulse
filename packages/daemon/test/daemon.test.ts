@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { saveJobFile, validateJob } from "@pulse/core";
 import { writeFileSync } from "node:fs";
 import type { PulseJob } from "@pulse/core";
-import { startDaemon } from "../src/server.ts";
+import { renderDashboard, startDaemon } from "../src/server.ts";
 import { buildLaunchdPlist, buildSystemdUnit, buildWindowsCommand } from "../src/install.ts";
 import { tempDir } from "../../core/test/helpers.ts";
 
@@ -323,6 +323,61 @@ describe("v1.2.2 /runs 出口脱敏（K-05）", () => {
     } finally {
       await handle.stop();
     }
+  });
+});
+
+describe("v1.3 面板增强（L-05）", () => {
+  test("包含最近运行与未 ACK，转义 HTML，不渲染 webhook 真值", () => {
+    const home = tempHome();
+    const store = new (require("@pulse/core").Store)(join(home, "pulse.db"));
+    const job = validateJob({
+      specVersion: 1,
+      id: "dash-job",
+      name: "dash-job",
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo x", timeoutSec: 5 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["webhook"], webhook: { url: "https://hook.example.com/SECRET", kind: "generic" } },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    expect(job.ok).toBe(true);
+    store.insertRun({
+      id: "run-dash",
+      jobId: "dash-job",
+      occurrenceId: "occ",
+      idempotencyKey: "k-dash",
+      triggerKind: "manual",
+      attemptNo: 1,
+      startedAt: 1000,
+    });
+    store.finishRun("run-dash", {
+      status: "failed",
+      failureClass: "gate",
+      finishedAt: 2000,
+      tokensIn: 1,
+      tokensOut: 2,
+      summary: "failed <script>alert(1)</script>",
+    });
+    store.recordNotification({
+      id: "n-dash",
+      jobId: "dash-job",
+      runId: "run-dash",
+      channel: "webhook",
+      kind: "critical",
+      fingerprint: "fp",
+      severity: "critical",
+      createdAt: 1000,
+      suppressed: false,
+      deliveryState: "delivered",
+      summary: "unacked",
+    });
+    const html = renderDashboard(job.job ? [job.job] : [], store, 1000, 5000);
+    expect(html).toContain("run-dash".slice(0, 8));
+    expect(html).toContain("未 ACK 告警");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toContain("<script>alert");
+    expect(html).not.toContain("SECRET");
+    store.close();
   });
 });
 

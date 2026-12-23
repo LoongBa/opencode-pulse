@@ -114,6 +114,9 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE runs ADD COLUMN slot INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  ALTER TABLE notifications ADD COLUMN summary TEXT;
+  `,
 ];
 
 interface JobRow {
@@ -571,11 +574,12 @@ export class Store {
     suppressed: boolean;
     ackAt?: number;
     deliveryState?: "delivered" | "failed" | "suppressed";
+    summary?: string;
   }): void {
     this.db
       .query(
-        `INSERT INTO notifications (id, job_id, run_id, channel, kind, fingerprint, severity, created_at, suppressed, ack_at, delivery_state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO notifications (id, job_id, run_id, channel, kind, fingerprint, severity, created_at, suppressed, ack_at, delivery_state, summary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -589,6 +593,7 @@ export class Store {
         input.suppressed ? 1 : 0,
         input.ackAt ?? null,
         input.deliveryState ?? (input.suppressed ? "suppressed" : "delivered"),
+        input.summary ?? null,
       );
   }
 
@@ -605,6 +610,26 @@ export class Store {
       )
       .get(jobId, fingerprint, since) as { id: string; createdAt: number } | null;
     return row ?? null;
+  }
+
+  countNotificationsForFingerprint(jobId: string, fingerprint: string, since: number): number {
+    const row = this.db
+      .query(
+        `SELECT COUNT(*) AS total FROM notifications
+         WHERE job_id = ? AND fingerprint = ? AND created_at >= ?`,
+      )
+      .get(jobId, fingerprint, since) as { total: number } | null;
+    return row?.total ?? 0;
+  }
+
+  hasEscalation(jobId: string, fingerprint: string, since: number): boolean {
+    const row = this.db
+      .query(
+        `SELECT 1 AS hit FROM notifications
+         WHERE job_id = ? AND fingerprint = ? AND kind = 'critical' AND created_at >= ? LIMIT 1`,
+      )
+      .get(jobId, fingerprint, since) as { hit: number } | null;
+    return row?.hit === 1;
   }
 
   listNotifications(limit = 20): Array<{
@@ -653,15 +678,31 @@ export class Store {
     return Number(result.changes ?? 0) > 0;
   }
 
-  pendingAcks(olderThan: number): Array<{ id: string; jobId: string; severity: string; createdAt: number }> {
+  pendingAcks(olderThan: number, limit = 100): Array<{
+    id: string;
+    jobId: string;
+    severity: string;
+    createdAt: number;
+    fingerprint: string | null;
+    channel: string;
+    summary: string | null;
+  }> {
     return this.db
       .query(
-        `SELECT id, job_id AS jobId, severity, created_at AS createdAt
+        `SELECT id, job_id AS jobId, severity, created_at AS createdAt, fingerprint, channel, summary
          FROM notifications WHERE severity = 'critical' AND ack_at IS NULL AND suppressed = 0
-           AND delivery_state = 'delivered' AND created_at <= ?
-         ORDER BY created_at ASC`,
+           AND delivery_state = 'delivered' AND kind NOT IN ('reminder') AND created_at <= ?
+         ORDER BY created_at ASC LIMIT ?`,
       )
-      .all(olderThan) as Array<{ id: string; jobId: string; severity: string; createdAt: number }>;
+      .all(olderThan, limit) as Array<{
+      id: string;
+      jobId: string;
+      severity: string;
+      createdAt: number;
+      fingerprint: string | null;
+      channel: string;
+      summary: string | null;
+    }>;
   }
   failStaleRuns(cutoff: number, now: number): number {
     const result = this.db

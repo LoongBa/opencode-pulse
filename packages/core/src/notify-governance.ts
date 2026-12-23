@@ -101,6 +101,7 @@ export function createGovernedNotifier(options: GovernanceOptions) {
       createdAt: now,
       suppressed: false,
       deliveryState: delivered ? "delivered" : "failed",
+      summary: payload.summary,
     });
     if (delivered && options.onDelivered) {
       try {

@@ -15,6 +15,9 @@ import {
   startFsPoller,
   DigestAggregator,
   redactDeep,
+  applyEscalation,
+  sendAckReminders,
+  deliver as deliverPayload,
   DISPLAY_MASK,
   loadJobsFromDirs,
   redactKnown,
@@ -74,18 +77,56 @@ export function loadOrCreateToken(home: string): string {
 
 const DASHBOARD_CSS = "body{font-family:system-ui,sans-serif;margin:24px;color:#222}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;font-size:13px}th{background:#f6f6f6}h1{font-size:18px}code{background:#f3f3f3;padding:1px 4px;border-radius:3px}";
 
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function renderDashboard(jobs: PulseJob[], store: Store, heartbeatAt: number | null, now: number): string {
   const rows = jobs
     .map((job) => {
       const row = store.getJobRow(job.id);
       const status = row?.status ?? job.status;
       const next = row?.next_due_at ?? computeNextDue(job, now);
-      const tokens = store.sumTokensSince(job.id, new Date(now).setHours(0, 0, 0, 0));
-      return `<tr><td><code>${job.id}</code></td><td>${job.trigger.kind}</td><td>${status}</td><td>${next ? new Date(next).toISOString() : "-"}</td><td>${tokens}</td></tr>`;
+      const tokens = store.sumTokensSince(job.id, dayStart(now, job.trigger.timezone));
+      return `<tr><td><code>${escapeHtml(job.id)}</code></td><td>${escapeHtml(job.trigger.kind)}</td><td>${escapeHtml(status)}</td><td>${next ? new Date(next).toISOString() : "-"}</td><td>${tokens}</td></tr>`;
     })
     .join("");
+  const runRows = store
+    .listRecentRuns(8)
+    .map((run) => {
+      const summary = escapeHtml(run.summary ?? "");
+      return `<tr><td><code>${escapeHtml(run.id.slice(0, 8))}</code></td><td>${escapeHtml(run.jobId)}</td><td>${escapeHtml(run.status)}</td><td>${run.tokensIn + run.tokensOut}</td><td>${summary}</td></tr>`;
+    })
+    .join("");
+  const pending = store.pendingAcks(now, 8);
+  const ackRows = pending
+    .map(
+      (item) =>
+        `<tr><td><code>${escapeHtml(item.jobId)}</code></td><td>${escapeHtml(item.severity)}</td><td>${new Date(item.createdAt).toISOString()}</td><td>${escapeHtml(item.summary ?? "")}</td></tr>`,
+    )
+    .join("");
   const age = heartbeatAt === null ? "无心跳" : `${Math.round((now - heartbeatAt) / 1000)}s 前`;
-  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OpenCode Pulse</title><style>${DASHBOARD_CSS}</style></head><body><h1>OpenCode Pulse · 只读面板</h1><p>心跳：${age} · 任务 ${jobs.length} 个</p><table><thead><tr><th>任务</th><th>模式</th><th>状态</th><th>下次执行</th><th>今日 Tokens</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+  const usage = store.usageByJob(dayStart(now));
+  const usageRows = usage
+    .map((item) => `<tr><td><code>${escapeHtml(item.key)}</code></td><td>${item.runs}</td><td>${item.tokensIn + item.tokensOut}</td></tr>`)
+    .join("");
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OpenCode Pulse</title><style>${DASHBOARD_CSS}</style></head><body>
+<h1>OpenCode Pulse · 只读面板</h1>
+<p>心跳：${age} · 任务 ${jobs.length} 个 · 未 ACK ${pending.length} 条</p>
+<h2>任务</h2>
+<table><thead><tr><th>任务</th><th>模式</th><th>状态</th><th>下次执行</th><th>今日 Tokens</th></tr></thead><tbody>${rows}</tbody></table>
+<h2>最近运行</h2>
+<table><thead><tr><th>Run</th><th>任务</th><th>状态</th><th>Tokens</th><th>摘要</th></tr></thead><tbody>${runRows || "<tr><td colspan=\"5\">暂无</td></tr>"}</tbody></table>
+<h2>未 ACK 告警</h2>
+<table><thead><tr><th>任务</th><th>级别</th><th>时间</th><th>摘要</th></tr></thead><tbody>${ackRows || "<tr><td colspan=\"4\">暂无</td></tr>"}</tbody></table>
+<h2>今日用量</h2>
+<table><thead><tr><th>任务</th><th>运行</th><th>Tokens</th></tr></thead><tbody>${usageRows || "<tr><td colspan=\"3\">暂无</td></tr>"}</tbody></table>
+</body></html>`;
 }
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
@@ -110,8 +151,39 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   const baseNotifier = createGovernedNotifier({ store, log, now, secrets });
   const digest = new DigestAggregator({ now, log, notify: baseNotifier });
   const notifier = async (payload: NotifyPayload, job: PulseJob): Promise<unknown> => {
-    if (digest.add(payload, job)) return { buffered: true };
-    return baseNotifier(payload, job);
+    const escalation = applyEscalation(store, job, payload, now());
+    if (escalation.suppress) {
+      store.recordNotification({
+        id: crypto.randomUUID(),
+        jobId: job.id,
+        runId: payload.runId,
+        channel: job.delivery.channels.join(","),
+        kind: "escalation_suppressed",
+        fingerprint: payload.fingerprint,
+        severity: payload.severity,
+        createdAt: now(),
+        suppressed: true,
+        summary: payload.summary,
+      });
+      log("info", "notify.escalation_suppressed", { jobId: job.id, fingerprint: payload.fingerprint });
+      return { suppressed: true };
+    }
+    if (escalation.escalated) {
+      log("warn", "notify.escalated", { jobId: job.id, fingerprint: payload.fingerprint });
+    }
+    if (digest.add(escalation.payload, job)) return { buffered: true };
+    return baseNotifier(escalation.payload, job);
+  };
+  const sendReminders = async (): Promise<void> => {
+    const jobs = loadJobs();
+    await sendAckReminders(jobs, {
+      store,
+      now,
+      log,
+      deliver: async (payload, job) => deliverPayload(job.delivery, payload, { log, secrets }),
+      kvGet: (key) => store.kvGet(key),
+      kvSet: (key, value) => store.kvSet(key, value, now()),
+    });
   };
   const deps: EngineDeps = {
     now,
@@ -224,6 +296,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       try {
         await tickOnce();
         await digest.flush();
+        await sendReminders();
       } finally {
         inflightTick = null;
       }
@@ -264,7 +337,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "1.2.2",
+          version: "1.3.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,

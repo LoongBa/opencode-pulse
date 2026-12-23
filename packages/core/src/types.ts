@@ -122,6 +122,7 @@ export interface DeliverySpec {
   silentOnNoop: boolean;
   quietHours?: string;
   dedupeWindowMin?: number;
+  ackReminderMin?: number;
   digestEveryMin?: number;
   channels: DeliveryChannel[];
   webhook?: { url: string; kind: WebhookKind };

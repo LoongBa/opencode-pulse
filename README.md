@@ -3,28 +3,66 @@
 本地无人值守的「调度 · 编排 · 投递」层：统一 cron / once / 事件触发 / Loop 自修正循环，零 Token 优先。
 
 - 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`
-- 开发纪律：`AGENTS.md`
+- 开发纪律：`AGENTS.md`（方案 → 独立评审 → 编码 → 独立复核 → 审核报告）
 - 当前迭代：`docs/3-开发迭代/任务看板.md`
+- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前 `1.3.0`）
 
 ## 快速开始
 
 ```bash
 bun install
-bun test
-bun run typecheck
-bun run pulse explain "1 12 * * *"
+bun test            # 174 tests
+bun run typecheck   # tsc --noEmit
+```
+
+```bash
+# 1) 用模板建一个任务
+bun run pulse new --list
+bun run pulse new daily-report --id my-daily
+
+# 2) 手动跑一次 / 预演（不产生副作用）
+bun run pulse run my-daily --dry
+bun run pulse run my-daily
+
+# 3) 常驻守护（前台；Ctrl+C 停止）
+PULSE_PORT=8787 bun run pulse daemon start
+bun run pulse daemon status          # 读 /health
+```
+
+后台保活：
+
+```bash
+bun run pulse daemon install          # 只打印 launchd/systemd/schtasks 内容
+bun run pulse daemon install --apply  # 写入模板文件（仍需按提示注册到系统）
+```
+
+> `daemon start` 为前台运行；后台常驻请用 `daemon install` + 系统服务（Bun 退出会回收子进程，故不提供 spawn 后台化）。
+
+## 常用命令
+
+```bash
+pulse list | status | doctor
+pulse run <id> [--dry]
+pulse logs <id> [limit]
+pulse retry <run-id> [--from step] [--rerun]
+pulse explain "<cron>" [--tz Asia/Shanghai]
+pulse usage [--by job|day] [--days 7] [--tz <zone>] [--json]
+pulse export --out <dir> [--raw]      # 默认脱敏导出，不可回灌
+pulse import <dir>                    # 同 id 跳过
+pulse hook install --hook pre-push --job <id>
 ```
 
 ## 包
 
 | 包 | 说明 |
 | --- | --- |
-| `packages/core` | 内核：规格校验、cron、表达式、preGate、pipeline、runners、guards、delivery、store、engine、scheduler |
-| `packages/cli` | `pulse` 命令行 |
+| `packages/core` | 规格校验、cron(时区/DST)、preGate、pipeline、runners、gate/guards、store、engine、scheduler、通知治理、worktree |
+| `packages/daemon` | `pulsed`：控制面 API（127.0.0.1 + token）、心跳、事件、面板 |
+| `packages/cli` | `pulse` 命令行（含 daemon / hook / 模板 / 导入导出） |
 | `packages/adapter-oc` | OpenCode 薄壳：`/loop`、`/pulse`、5 个 Agent 工具 |
 
-## 状态（v1.2.2）
+## 状态
 
-已实现：规格与校验、cron/at/interval/adaptive、L1 条件、preGate 三模式、pipeline（when/传值/重试/超时）、shell/builtin/http runner + LLM 桥、gate 验收、熔断与预算、SQLite 存储与幂等、调度 tick 与资源锁、CLI、OC 薄壳。
+已实现 v1.3：内核闭环、时区/DST、整轮重试、用量报表、常驻 `pulsed` 控制面、心跳与对账、事件（fs 轮询兜底 / webhook / hook）、通知治理（去重/免打扰/升级/ACK/提醒/digest）、worktree 隔离与回收、并发策略、任务模板与导入导出、只读面板。
 
-已实现 v1.2：常驻 `pulsed` 控制面、心跳/对账、fs 事件（轮询兜底）、通知治理与 digest、worktree 隔离与回收、并发策略（queue_one/parallel）。未实现：多宿主 Driver（v2.0，依赖宿主契约）、MCP / A2A（v3.0）。
+未实现（依赖阻塞）：多宿主 Driver、MCP / A2A、`onPass=merge/pr`、`mcp` 事件源。
