@@ -131,6 +131,9 @@ function normalizeStep(input: unknown, index: number, errors: string[]): StepSpe
     }
     const sessionId = asString(input.sessionId);
     if (sessionId) step.sessionId = sessionId;
+    if ((session === "named" || session === "reuse") && !sessionId) {
+      errors.push(`步骤 ${id}：session="${session}" 必须提供 sessionId`);
+    }
     const allowedTools = asStringArray(input.allowedTools);
     if (allowedTools) step.allowedTools = allowedTools;
   }
@@ -326,6 +329,16 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   }
   const overlap = asString(triggerRaw?.overlap) ?? "skip";
   const workspaceRaw = asString(input.workspace) ?? "repo";
+  const driverRaw = asString(input.driver) ?? "opencode";
+  if (!["opencode", "dsh", "generic-cli"].includes(driverRaw)) {
+    errors.push(`driver 非法："${driverRaw}"（opencode / dsh / generic-cli）`);
+  }
+  const driverCommand = asStringArray(input.driverCommand);
+  if (driverRaw === "generic-cli") {
+    if (!driverCommand || driverCommand.length === 0 || driverCommand[0]?.trim() === "") {
+      errors.push('driver="generic-cli" 必须提供 driverCommand（首项为可执行文件）');
+    }
+  }
   if (workspaceRaw !== "repo" && workspaceRaw !== "worktree") {
     errors.push(`workspace 非法："${workspaceRaw}"（repo / worktree）`);
   }
@@ -458,6 +471,11 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     }
   }
 
+  for (const step of pipeline) {
+    if (step.runner === "llm" && step.session === "inherit" && driverRaw !== "opencode") {
+      errors.push(`步骤 ${step.id}：session="inherit" 仅适用于 driver="opencode"（当前 ${driverRaw}）`);
+    }
+  }
   const hasGateStep = pipeline.some((step) => step.gate);
   const stopOnPass = asBoolean(guardRaw.stopOnPass) ?? true;
   const onPassRaw = asString(guardRaw.onPass);
@@ -484,6 +502,8 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     rulesVersion: asNumber(input.rulesVersion) ?? 1,
     requires: asStringArray(input.requires),
     workspace: workspaceRaw as "repo" | "worktree",
+    driver: driverRaw as "opencode" | "dsh" | "generic-cli",
+    driverCommand,
     trigger: {
       kind: kind as TriggerKind,
       cron: cronExpr,

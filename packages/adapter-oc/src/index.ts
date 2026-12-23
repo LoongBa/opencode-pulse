@@ -19,6 +19,7 @@ import {
   validateJob,
 } from "@pulse/core";
 import type { EngineDeps, LlmBridge, LogFn, PulseJob, PulseToolService, RunnerKind } from "@pulse/core";
+import { buildDriverForJob, createDriverBridge, defaultExec } from "@pulse/drivers";
 import { parseLoopInvocation } from "./loop-parse.ts";
 import type { OcCommandContext, OcPluginApi } from "./loop-parse.ts";
 export type { OcCommandContext, OcCommandDefinition, OcPluginApi, OcToolDefinition } from "./loop-parse.ts";
@@ -69,6 +70,13 @@ export function createPulseRuntime(options: PulseRuntimeOptions = {}): PulseRunt
     store,
     runners,
     llm: options.llm,
+    llmFor: (job) => {
+      if (options.llm) return { bridge: options.llm };
+      const selection = buildDriverForJob(job, defaultExec);
+      if (selection.error || !selection.driver) return { error: selection.error ?? "driver 未解析" };
+      const bridgeLog = (event: string, fields?: Record<string, unknown>): void => log("info", event, fields);
+      return { bridge: createDriverBridge({ driver: selection.driver, log: bridgeLog }) };
+    },
     log,
     notify: createGovernedNotifier({ store, log, now, secrets }),
     workdir,
@@ -318,6 +326,8 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
         id,
         name: input.name ? String(input.name) : id,
         workspace: input.workspace ?? "repo",
+        driver: input.driver,
+        driverCommand: input.driverCommand,
         enabled: true,
         trigger: {
           kind,

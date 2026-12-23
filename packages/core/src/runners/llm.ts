@@ -91,19 +91,21 @@ export const llmRunner: Runner = {
       };
     } catch (error) {
       const timedOut = deadline.timedOut();
+      const message = (error as Error).message;
+      const configLike = /ENOENT|not found|cannot find|缺少|未找到/i.test(message);
       return {
         stepId: step.id,
         runner: "llm",
         status: timedOut ? "timeout" : "failed",
         exitCode: null,
         stdout: "",
-        stderr: (error as Error).message,
+        stderr: message,
         output: "",
         tokensIn: 0,
         tokensOut: 0,
         durationMs: ctx.now() - startedAt,
-        failureClass: "model",
-        errorMessage: timedOut ? `llm 超时 ${step.timeoutSec}s` : (error as Error).message,
+        failureClass: configLike ? "config" : "model",
+        errorMessage: timedOut ? `llm 超时 ${step.timeoutSec}s` : message,
       };
     } finally {
       deadline.dispose();

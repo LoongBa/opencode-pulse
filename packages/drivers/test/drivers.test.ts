@@ -35,7 +35,7 @@ describe("v2 Driver 命令拼装（P-01）", () => {
   test("OpenCode 走 stdin，session/model 走参数", async () => {
     const exec = fakeExec();
     const driver = createOpenCodeDriver({ exec });
-    const result = await driver.execute(request({ sessionId: "sess-1", model: "fast" }), new AbortController().signal);
+    const result = await driver.execute(request({ sessionId: "sess-1", model: "fast", resume: true }), new AbortController().signal);
     const call = exec.calls[0]!;
     expect(call.argv).toContain("--session");
     expect(call.argv).toContain("sess-1");

@@ -45,6 +45,8 @@ export function createPulseTools(service: PulseToolService): PulseToolDefinition
           preGateTriggerOn: { type: "string", enum: ["non_zero", "zero", "output_changed"] },
           sessionId: { type: "string" },
           workspace: { type: "string", enum: ["repo", "worktree"] },
+          driver: { type: "string", enum: ["opencode", "dsh", "generic-cli"] },
+          driverCommand: { type: "array", items: { type: "string" } },
           eventType: { type: "string", enum: ["fs", "hook", "webhook", "mcp"] },
           eventPattern: { type: "string" },
           eventPath: { type: "string" },

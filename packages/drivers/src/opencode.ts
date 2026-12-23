@@ -10,7 +10,7 @@ export const OPENCODE_CAPABILITIES: RunnerCapabilities = {
 
 export function buildOpenCodeArgv(request: DriverRequest): string[] {
   const argv = ["opencode", "run"];
-  if (request.sessionId) argv.push("--session", request.sessionId);
+  if (request.resume && request.sessionId) argv.push("--session", request.sessionId);
   if (request.model) argv.push("--model", request.model);
   argv.push("-");
   return argv;

@@ -31,6 +31,7 @@ export interface EngineDeps {
   store: Store;
   runners: Partial<Record<RunnerKind, Runner>>;
   llm?: LlmBridge;
+  llmFor?: (job: PulseJob) => { bridge?: LlmBridge; error?: string };
   log: LogFn;
   notify?: (payload: NotifyPayload, job: PulseJob) => Promise<unknown>;
   workdir: (job: PulseJob) => string;
@@ -117,6 +118,7 @@ interface AttemptSpec {
   dryRun: boolean;
   resumeFromStep?: string;
   preflightError?: string;
+  preflightDriverError?: string;
 }
 
 interface AttemptOutcome {
@@ -142,6 +144,8 @@ export async function executeJob(
     else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
   }
   const lockHolder = `run-${newId()}`;
+  const driverSelection = deps.llmFor?.(job);
+  const driverError = driverSelection?.error;
   const hasSideEffect = job.pipeline.some((step) => step.sideEffect === true);
   const baseAttempt = options.attemptNo ?? 1;
   const slot = options.slot ?? 0;
@@ -215,7 +219,7 @@ export async function executeJob(
         set: (key, value) => deps.store.kvSet(key, value, deps.now()),
       },
       log: deps.log,
-      llm: deps.llm,
+      llm: deps.llmFor?.(job).bridge ?? deps.llm,
       artifactsDir: artifactsDirFor(deps.artifactsRoot, runId),
       secrets: spec.secrets,
       skipUntilStep: spec.resumeFromStep,
@@ -260,10 +264,16 @@ export async function executeJob(
     let fingerprintValue: string | undefined;
     let sessionId: string | undefined;
 
-    if (spec.preflightError) {
+    const driverFailure = spec.preflightDriverError;
+    if (spec.preflightError || driverFailure) {
       status = "failed";
       failureClass = "config";
-      skippedReason = redactKnown(`worktree_create_failed: ${spec.preflightError}`, spec.secrets);
+      skippedReason = redactKnown(
+        spec.preflightError
+          ? `worktree_create_failed: ${spec.preflightError}`
+          : `driver_unavailable: ${driverFailure}`,
+        spec.secrets,
+      );
     } else try {
       const pipeline = await runPipeline(ctx, deps.runners);
       safeSteps = pipeline.steps.map((step) => ({
@@ -475,6 +485,7 @@ export async function executeJob(
         dryRun,
         resumeFromStep,
         preflightError: worktreeError,
+        preflightDriverError: driverError,
       });
       if (result.duplicated) return result.outcome;
       if (!result.retryable || retryIndex === maxRetries) break;
@@ -628,7 +639,7 @@ function buildPreflightScope(
       set: (key, value) => deps.store.kvSet(key, value, deps.now()),
     },
     log: deps.log,
-    llm: deps.llm,
+    llm: deps.llmFor?.(job).bridge ?? deps.llm,
     artifactsDir: join(tmpdir(), "pulse-preflight"),
     secrets,
     dryRun,

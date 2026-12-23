@@ -148,6 +148,8 @@ export interface PulseJob {
   rulesVersion: number;
   requires?: string[];
   workspace?: "repo" | "worktree";
+  driver?: "opencode" | "dsh" | "generic-cli";
+  driverCommand?: string[];
   trigger: TriggerSpec;
   preGate?: PreGateSpec;
   pipeline: StepSpec[];

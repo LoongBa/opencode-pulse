@@ -6,10 +6,8 @@ export interface DriverBridgeOptions {
   log?: (event: string, fields?: Record<string, unknown>) => void;
 }
 
-function shouldResume(request: LlmRequest): boolean {
-  if (request.session === "reuse" || request.session === "named") return Boolean(request.sessionId);
-  if (request.session === "inherit") return Boolean(request.sessionId);
-  return false;
+function wantsResume(request: LlmRequest): boolean {
+  return request.session === "reuse" || request.session === "named" || request.session === "inherit";
 }
 
 export function createDriverBridge(options: DriverBridgeOptions): LlmBridge {
@@ -17,7 +15,12 @@ export function createDriverBridge(options: DriverBridgeOptions): LlmBridge {
   return {
     async run(request: LlmRequest): Promise<LlmResponse> {
       const degraded: string[] = [];
-      let resume = shouldResume(request);
+      let resume = wantsResume(request);
+      if (resume && !request.sessionId) {
+        resume = false;
+        degraded.push("session_missing");
+        options.log?.("driver.capability_degraded", { driver: driver.id, capability: "session_missing" });
+      }
       if (resume && !driver.capabilities.supportsSessionReuse) {
         resume = false;
         degraded.push("session_reuse");
@@ -32,7 +35,7 @@ export function createDriverBridge(options: DriverBridgeOptions): LlmBridge {
           prompt: request.prompt,
           cwd: request.cwd ?? process.cwd(),
           model: request.model,
-          sessionId: request.sessionId,
+          sessionId: resume ? request.sessionId : undefined,
           resume,
           timeoutSec: request.timeoutSec ?? 300,
           env: request.env ?? {},

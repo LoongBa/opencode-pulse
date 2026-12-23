@@ -11,36 +11,39 @@
     },
     "packages/adapter-oc": {
       "name": "@pulse/adapter-oc",
-      "version": "1.4.0",
+      "version": "2.0.0-rc.1",
       "dependencies": {
         "@pulse/core": "workspace:*",
+        "@pulse/drivers": "workspace:*",
       },
     },
     "packages/cli": {
       "name": "@pulse/cli",
-      "version": "1.4.0",
+      "version": "2.0.0-rc.1",
       "bin": {
         "pulse": "src/main.ts",
       },
       "dependencies": {
         "@pulse/core": "workspace:*",
+        "@pulse/drivers": "workspace:*",
       },
     },
     "packages/core": {
       "name": "@pulse/core",
-      "version": "1.4.0",
+      "version": "2.0.0-rc.1",
       "dependencies": {
         "yaml": "2.6.1",
       },
     },
     "packages/daemon": {
       "name": "@pulse/daemon",
-      "version": "1.4.0",
+      "version": "2.0.0-rc.1",
       "bin": {
         "pulsed": "src/main.ts",
       },
       "dependencies": {
         "@pulse/core": "workspace:*",
+        "@pulse/drivers": "workspace:*",
       },
     },
     "packages/drivers": {

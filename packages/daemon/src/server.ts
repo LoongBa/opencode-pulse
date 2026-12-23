@@ -14,6 +14,7 @@ import {
   maskSpecForDisplay,
   startFsPoller,
   pruneMissingJobs,
+  collectDriverBinaries,
   DigestAggregator,
   redactDeep,
   applyEscalation,
@@ -29,6 +30,7 @@ import {
   llmRunner,
 } from "@pulse/core";
 import type { EngineDeps, LlmBridge, LogFn, NotifyPayload, PulseJob, RunnerKind } from "@pulse/core";
+import { buildDriverForJob, createDriverBridge, defaultExec } from "@pulse/drivers";
 
 export interface DaemonOptions {
   home?: string;
@@ -191,6 +193,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     store,
     runners,
     llm: options.llm,
+    llmFor: (job) => {
+      if (options.llm) return { bridge: options.llm };
+      const selection = buildDriverForJob(job, defaultExec);
+      if (selection.error || !selection.driver) return { error: selection.error ?? "driver 未解析" };
+      return { bridge: createDriverBridge({ driver: selection.driver, log: (event, fields) => log("info", event, fields) }) };
+    },
     log,
     notify: notifier,
     workdir,
@@ -339,7 +347,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.0.0-rc.1",
+          version: "2.0.0-rc.2",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -511,6 +519,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           .filter((row): row is NonNullable<typeof row> => row !== null && row.status === "paused")
           .map((row) => ({ id: row.id, pausedReason: row.paused_reason }));
         const stale = store.listRecentRuns(50).filter((run) => run.status === "running").length;
+        const missingDrivers: Array<{ id: string; bin: string }> = [];
+        for (const job of loaded.jobs) {
+          for (const bin of collectDriverBinaries(job)) {
+            const found = Bun.which(bin) ?? (process.platform === "win32" ? (Bun.which(`${bin}.cmd`) ?? Bun.which(`${bin}.exe`)) : null);
+            if (!found) missingDrivers.push({ id: job.id, bin });
+          }
+        }
         return json({
           ok: loaded.errors.length === 0,
           home,
@@ -518,6 +533,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           jobs: loaded.jobs.length,
           paused: pausedRows,
           staleRunning: stale,
+          missingDrivers,
           errors: loaded.errors,
         });
       }

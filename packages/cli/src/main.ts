@@ -23,6 +23,7 @@ import {
   createGovernedNotifier,
   installGitHook,
   createJobFromTemplate,
+  collectDriverBinaries,
   pruneMissingJobs,
   listTemplates,
   exportJobs,
@@ -34,6 +35,7 @@ import {
 } from "@pulse/core";
 import type { EngineDeps, PulseJob, RunRecord, RunnerKind, StepRecord } from "@pulse/core";
 import { daemonEntryPath, installService, serviceSpecFor } from "../../daemon/src/install.ts";
+import { buildDriverForJob, createDriverBridge, defaultExec } from "@pulse/drivers";
 import { loadOrCreateToken, startDaemon } from "../../daemon/src/server.ts";
 
 const HOME = process.env.PULSE_HOME ?? join(homedir(), ".config", "opencode", "pulse");
@@ -75,6 +77,12 @@ function engineDeps(store: Store): EngineDeps {
     runners,
     log,
     notify: createGovernedNotifier({ store, log, now: () => Date.now(), secrets }),
+    llmFor: (job) => {
+      const selection = buildDriverForJob(job, defaultExec);
+      if (selection.error || !selection.driver) return { error: selection.error ?? "driver 未解析" };
+      const bridgeLog = (event: string, fields?: Record<string, unknown>): void => log("info", event, fields);
+      return { bridge: createDriverBridge({ driver: selection.driver, log: bridgeLog }) };
+    },
     workdir: () => process.cwd(),
     artifactsRoot: ARTIFACTS,
     env: process.env as Record<string, string>,
@@ -696,6 +704,7 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
 
   for (const job of jobs) {
     const bins = collectRequiredBinaries(job);
+    for (const driverBin of collectDriverBinaries(job)) bins.push(driverBin);
     for (const bin of bins) {
       if (!resolveBinary(bin)) {
         problems += 1;

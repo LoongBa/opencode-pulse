@@ -17,6 +17,7 @@ export * from "./templates.ts";
 export * from "./portability.ts";
 export * from "./reconcile.ts";
 export * from "./tool-api.ts";
+export * from "./driver-info.ts";
 export * from "./worktree.ts";
 export * from "./watchers.ts";
 export * from "./scope.ts";

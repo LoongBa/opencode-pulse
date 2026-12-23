@@ -5,13 +5,13 @@
 - 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`
 - 开发纪律：`AGENTS.md`（方案 → 独立评审 → 编码 → 独立复核 → 审核报告）
 - 当前迭代：`docs/3-开发迭代/任务看板.md`
-- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.0.0-rc.1`）
+- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.0.0-rc.2`）
 
 ## 快速开始
 
 ```bash
 bun install
-bun test            # 204 tests
+bun test            # 210 tests
 bun run typecheck   # tsc --noEmit
 ```
 
