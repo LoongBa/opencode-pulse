@@ -1,0 +1,18 @@
+{
+  "name": "opencode-pulse",
+  "version": "1.2.2",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pulse": "bun packages/cli/src/main.ts"
+  },
+  "devDependencies": {
+    "bun-types": "1.3.6",
+    "typescript": "5.7.3"
+  }
+}

@@ -1,0 +1,16 @@
+node_modules/
+*.db
+*.db-wal
+*.db-shm
+dist/
+.pulse/runs/
+.pulse/worktrees/
+artifacts/
+*.log
+.DS_Store
+Thumbs.db
+.homegraph/
+.deveco/
+.pulse/
+pulsed.pid
+

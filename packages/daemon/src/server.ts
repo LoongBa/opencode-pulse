@@ -1,0 +1,449 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  Scheduler,
+  Store,
+  computeNextDue,
+  createGovernedNotifier,
+  executeJob,
+  isOverdue,
+  dayStart,
+  jobToYaml,
+  maskSpecForDisplay,
+  startFsPoller,
+  DigestAggregator,
+  redactDeep,
+  DISPLAY_MASK,
+  loadJobsFromDirs,
+  redactKnown,
+  saveJobFile,
+  shellRunner,
+  builtinRunner,
+  httpRunner,
+  llmRunner,
+} from "@pulse/core";
+import type { EngineDeps, LlmBridge, LogFn, NotifyPayload, PulseJob, RunnerKind } from "@pulse/core";
+
+export interface DaemonOptions {
+  home?: string;
+  port?: number;
+  hostname?: string;
+  token?: string;
+  log?: LogFn;
+  now?: () => number;
+  llm?: LlmBridge;
+  tickMs?: number;
+  fsPollMs?: number;
+  workdir?: () => string;
+  tokenOverride?: string;
+}
+
+export interface DaemonHandle {
+  port: number;
+  baseUrl: string;
+  token: string;
+  store: Store;
+  stop: () => Promise<void>;
+  tickOnce: () => Promise<void>;
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function text(body: string, status = 200): Response {
+  return new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8" } });
+}
+
+export function loadOrCreateToken(home: string): string {
+  const path = join(home, "token");
+  if (existsSync(path)) {
+    const value = readFileSync(path, "utf8").trim();
+    if (value.length >= 16) return value;
+  }
+  const token = crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(path, `${token}\n`, { encoding: "utf8", mode: 0o600 });
+  return token;
+}
+
+const DASHBOARD_CSS = "body{font-family:system-ui,sans-serif;margin:24px;color:#222}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ddd;padding:6px 8px;text-align:left;font-size:13px}th{background:#f6f6f6}h1{font-size:18px}code{background:#f3f3f3;padding:1px 4px;border-radius:3px}";
+
+export function renderDashboard(jobs: PulseJob[], store: Store, heartbeatAt: number | null, now: number): string {
+  const rows = jobs
+    .map((job) => {
+      const row = store.getJobRow(job.id);
+      const status = row?.status ?? job.status;
+      const next = row?.next_due_at ?? computeNextDue(job, now);
+      const tokens = store.sumTokensSince(job.id, new Date(now).setHours(0, 0, 0, 0));
+      return `<tr><td><code>${job.id}</code></td><td>${job.trigger.kind}</td><td>${status}</td><td>${next ? new Date(next).toISOString() : "-"}</td><td>${tokens}</td></tr>`;
+    })
+    .join("");
+  const age = heartbeatAt === null ? "无心跳" : `${Math.round((now - heartbeatAt) / 1000)}s 前`;
+  return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>OpenCode Pulse</title><style>${DASHBOARD_CSS}</style></head><body><h1>OpenCode Pulse · 只读面板</h1><p>心跳：${age} · 任务 ${jobs.length} 个</p><table><thead><tr><th>任务</th><th>模式</th><th>状态</th><th>下次执行</th><th>今日 Tokens</th></tr></thead><tbody>${rows}</tbody></table></body></html>`;
+}
+
+export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
+  const home = options.home ?? process.env.PULSE_HOME ?? join(homedir(), ".config", "opencode", "pulse");
+  const jobsDir = join(home, "jobs");
+  const now = options.now ?? (() => Date.now());
+  const workdir = options.workdir ?? (() => process.cwd());
+  const secrets = (process.env.PULSE_SECRETS ?? "").split(",").filter((item) => item.trim().length >= 4);
+  const log: LogFn =
+    options.log ??
+    ((level, event, fields) => {
+      process.stderr.write(`${new Date(now()).toISOString()} ${level} ${event}${fields ? ` ${redactKnown(JSON.stringify(fields), secrets)}` : ""}\n`);
+    });
+  const store = new Store(join(home, "pulse.db"), { now });
+  const token = options.tokenOverride ?? options.token ?? loadOrCreateToken(home);
+  const runners: Partial<Record<RunnerKind, typeof shellRunner>> = {
+    shell: shellRunner,
+    builtin: builtinRunner,
+    http: httpRunner,
+    llm: llmRunner,
+  };
+  const baseNotifier = createGovernedNotifier({ store, log, now, secrets });
+  const digest = new DigestAggregator({ now, log, notify: baseNotifier });
+  const notifier = async (payload: NotifyPayload, job: PulseJob): Promise<unknown> => {
+    if (digest.add(payload, job)) return { buffered: true };
+    return baseNotifier(payload, job);
+  };
+  const deps: EngineDeps = {
+    now,
+    store,
+    runners,
+    llm: options.llm,
+    log,
+    notify: notifier,
+    workdir,
+    artifactsRoot: join(home, "artifacts"),
+    env: process.env as Record<string, string>,
+    secrets,
+  };
+
+  const loadJobs = (): PulseJob[] => loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]).jobs;
+  const syncJobs = (jobs: PulseJob[]): void => {
+    for (const job of jobs) store.upsertJob(job, jobToYaml(job), computeNextDue(job, now()), now());
+  };
+  const initialJobs = loadJobs();
+  syncJobs(initialJobs);
+  const reconciled = store.failStaleRuns(now() - 10 * 60_000, now());
+  if (reconciled > 0) log("warn", "startup.reconciled", { runs: reconciled });
+
+  const scheduler = new Scheduler({ store, deps, jobs: initialJobs, tickMs: options.tickMs ?? 30_000 });
+  const watchers = new Map<string, { signature: string; close: () => void; degraded: boolean }>();
+
+  const reconcileWatchers = (jobs: PulseJob[]): void => {
+    const expected = new Map<string, { signature: string; root: string; pattern: string; job: PulseJob }>();
+    for (const job of jobs) {
+      if (job.trigger.kind !== "event" || job.trigger.event?.type !== "fs") continue;
+      const root = job.trigger.event.path ?? workdir();
+      const pattern = job.trigger.event.pattern ?? "**/*";
+      expected.set(job.id, { signature: `${root}|${pattern}`, root, pattern, job });
+    }
+    for (const [jobId, entry] of watchers) {
+      if (!expected.has(jobId)) {
+        entry.close();
+        watchers.delete(jobId);
+      }
+    }
+    for (const [jobId, entry] of expected) {
+      const current = watchers.get(jobId);
+      if (current && current.signature === entry.signature) continue;
+      if (current) current.close();
+      try {
+        const handle = startFsPoller({
+          root: entry.root,
+          pattern: entry.pattern,
+          intervalMs: options.fsPollMs ?? 5000,
+          onBatch: (paths) => {
+            log("info", "event.fs", { jobId, paths: paths.slice(0, 5), count: paths.length });
+            void scheduler.dispatchEvent(entry.job).catch((error: unknown) => {
+              log("error", "event.fs_error", { jobId, error: (error as Error).message });
+            });
+          },
+          onWarn: (message, detail) => log("warn", "event.fs_degraded", { jobId, message, ...detail }),
+        });
+        watchers.set(jobId, { signature: entry.signature, close: handle.close, degraded: handle.degraded });
+        log("info", "event.watcher_registered", { jobId, root: entry.root, pattern: entry.pattern, degraded: handle.degraded });
+      } catch (error) {
+        log("error", "event.watcher_failed", { jobId, error: (error as Error).message });
+      }
+    }
+  };
+
+  const checkDeadMan = async (): Promise<void> => {
+    const jobs = loadJobs();
+    const pending = store.pendingAcks(now());
+    for (const job of jobs) {
+      if (!job.guard.expectRunWithin) continue;
+      const runs = store.listRuns(job.id, 1);
+      const last = runs[0] ?? null;
+      if (!isOverdue(last ? last.startedAt : null, job.guard.expectRunWithin, now())) continue;
+      if (pending.some((item) => item.jobId === job.id)) continue;
+      const payload: NotifyPayload = {
+        jobId: job.id,
+        jobName: job.name,
+        runId: last ? last.id : "",
+        status: "missed" as NotifyPayload["status"],
+        severity: "critical",
+        summary: `${job.name}: 超过 expectRunWithin 未运行`,
+        tokens: 0,
+        durationMs: 0,
+        fingerprint: `missed|${job.id}`,
+      };
+      await notifier(payload, job);
+    }
+  };
+
+  const tickOnce = async (): Promise<void> => {
+    const jobs = loadJobs();
+    syncJobs(jobs);
+    scheduler.setJobs(jobs);
+    reconcileWatchers(jobs);
+    const result = await scheduler.tick(now());
+    store.kvSet("tick_at", String(now()), now());
+    for (const item of result.skipped) {
+      log(item.reason === "lease_held_by_other" ? "warn" : "info", "scheduler.skipped", item);
+    }
+    await checkDeadMan();
+  };
+
+  const heartbeat = setInterval(() => {
+    store.kvSet("heartbeat_at", String(now()), now());
+  }, 30_000);
+  let inflightTick: Promise<void> | null = null;
+  const runTick = async (): Promise<void> => {
+    if (inflightTick) return inflightTick;
+    inflightTick = (async () => {
+      try {
+        await tickOnce();
+        await digest.flush();
+      } finally {
+        inflightTick = null;
+      }
+    })();
+    return inflightTick;
+  };
+  const ticker = setInterval(() => {
+    void runTick().catch((error: unknown) => {
+      log("error", "daemon.tick_error", { error: (error as Error).message });
+    });
+  }, options.tickMs ?? 30_000);
+  store.kvSet("heartbeat_at", String(now()), now());
+  void runTick().catch((error: unknown) => {
+    log("error", "daemon.initial_tick_error", { error: (error as Error).message });
+  });
+
+  const tokenHash = createHash("sha256").update(token).digest();
+  const matches = (candidate: string): boolean => {
+    const candidateHash = createHash("sha256").update(candidate).digest();
+    return candidateHash.length === tokenHash.length && timingSafeEqual(candidateHash, tokenHash);
+  };
+  const authorized = (req: Request): boolean => {
+    const direct = req.headers.get("x-pulse-token");
+    if (direct && matches(direct)) return true;
+    const auth = req.headers.get("authorization");
+    if (auth?.startsWith("Bearer ") && matches(auth.slice(7))) return true;
+    return false;
+  };
+
+  const server = Bun.serve({
+    port: options.port ?? 0,
+    hostname: options.hostname ?? "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      const pathname = url.pathname;
+      if (pathname === "/health") {
+        const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+        const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
+        const portrait = {
+          ok: true,
+          version: "1.2.2",
+          heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
+          tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
+          jobs: loadJobs().length,
+        };
+        return json(portrait);
+      }
+      if (!authorized(req)) return json({ ok: false, error: "unauthorized" }, 401);
+      if (pathname === "/" && req.method === "GET") {
+        const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+        return new Response(renderDashboard(loadJobs(), store, heartbeatAt, now()), {
+          headers: { "content-type": "text/html; charset=utf-8" },
+        });
+      }
+      if (pathname === "/status" && req.method === "GET") {
+        const jobs = loadJobs();
+        const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+        return json({
+          ok: true,
+          heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
+          degradedWatchers: [...watchers.values()].filter((entry) => entry.degraded).length,
+          jobs: jobs.map((job) => {
+            const row = store.getJobRow(job.id);
+            return {
+              id: job.id,
+              name: job.name,
+              trigger: job.trigger.kind,
+              status: row?.status ?? job.status,
+              nextDueAt: row?.next_due_at ?? computeNextDue(job, now()),
+              todayTokens: store.sumTokensSince(job.id, dayStart(now(), job.trigger.timezone)),
+              consecutiveFailures: row?.consecutive_failures ?? 0,
+              iteration: row?.iteration ?? 0,
+            };
+          }),
+        });
+      }
+      if (pathname === "/jobs" && req.method === "GET") {
+        return json({ ok: true, jobs: loadJobs().map((job) => maskSpecForDisplay(job)) });
+      }
+      if (pathname === "/jobs" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body) return json({ ok: false, error: "invalid json" }, 400);
+        if (JSON.stringify(body).includes(DISPLAY_MASK)) {
+          return json({ ok: false, error: "body 含展示掩码，拒绝写回（掩码不得进入真相源）" }, 400);
+        }
+        const { validateJob } = await import("@pulse/core");
+        const result = validateJob(body);
+        if (!result.ok || !result.job) return json({ ok: false, errors: result.errors }, 400);
+        if (existsSync(join(workdir(), ".pulse", "jobs", `${result.job.id}.yaml`))) {
+          return json({ ok: false, error: "仓库 .pulse/jobs 中已有同 id 任务（文件优先，R1），请先删除或改名" }, 409);
+        }
+        saveJobFile(jobsDir, result.job);
+        store.upsertJob(result.job, jobToYaml(result.job), computeNextDue(result.job, now()), now());
+        return json({ ok: true, job: result.job });
+      }
+      const jobMatch = /^\/jobs\/([^/]+)$/.exec(pathname);
+      if (jobMatch) {
+        const id = decodeURIComponent(jobMatch[1] ?? "");
+        const job = loadJobs().find((item) => item.id === id);
+        if (!job) return json({ ok: false, error: "job not found" }, 404);
+        if (req.method === "GET") return json({ ok: true, job: maskSpecForDisplay(job) });
+        if (req.method === "DELETE") {
+          const sourcePath = job.sourcePath ?? null;
+          if (!sourcePath) {
+            store.removeJob(id);
+            return json({ ok: true, deleted: [], note: "no source file recorded" });
+          }
+          const normalizedSource = sourcePath.replace(/\\/g, "/");
+          const inJobsDir = normalizedSource.startsWith(jobsDir.replace(/\\/g, "/") + "/");
+          if (!inJobsDir) {
+            return json({ ok: false, error: "该任务来自仓库 .pulse/jobs，须手工删除 YAML（R1：文件是真相源）" }, 409);
+          }
+          if (existsSync(sourcePath)) rmSync(sourcePath, { force: true });
+          store.removeJob(id);
+          return json({ ok: true, deleted: [sourcePath] });
+        }
+      }
+      const controlMatch = /^\/jobs\/([^/]+)\/control$/.exec(pathname);
+      if (controlMatch && req.method === "POST") {
+        const id = decodeURIComponent(controlMatch[1] ?? "");
+        const body = (await req.json().catch(() => ({}))) as { action?: string; dryRun?: boolean };
+        const job = loadJobs().find((item) => item.id === id);
+        if (!job) return json({ ok: false, error: "job not found" }, 404);
+        const action = body.action ?? "";
+        if (action === "pause" || action === "stop") {
+          store.updateJobState(id, { status: "paused", nextDueAt: null }, now());
+          return json({ ok: true, status: "paused" });
+        }
+        if (action === "resume") {
+          store.updateJobState(id, { status: "active", nextDueAt: computeNextDue(job, now()) }, now());
+          return json({ ok: true, status: "active" });
+        }
+        if (action === "run" || action === "dry-run") {
+          const outcome = await executeJob(job, deps, { dryRun: action === "dry-run", triggerKind: "manual" });
+          return json({ ok: true, run: redactDeep(outcome, secrets) });
+        }
+        return json({ ok: false, error: `unknown action: ${action}` }, 400);
+      }
+      const runsMatch = /^\/jobs\/([^/]+)\/runs$/.exec(pathname);
+      if (runsMatch && req.method === "GET") {
+        const id = decodeURIComponent(runsMatch[1] ?? "");
+        const rawLimit = Number(url.searchParams.get("limit") ?? "20");
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 200) : 20;
+        return json({ ok: true, runs: redactDeep(store.listRuns(id, limit), secrets) });
+      }
+      const runMatch = /^\/runs\/([^/]+)$/.exec(pathname);
+      if (runMatch && req.method === "GET") {
+        const id = decodeURIComponent(runMatch[1] ?? "");
+        const run = store.getRun(id);
+        if (!run) return json({ ok: false, error: "run not found" }, 404);
+        return json({ ok: true, run: redactDeep(run, secrets), steps: redactDeep(store.listSteps(id), secrets) });
+      }
+      if (pathname === "/usage" && req.method === "GET") {
+        const by = url.searchParams.get("by") ?? "job";
+        const days = Number(url.searchParams.get("days") ?? "7");
+        const since = now() - (Number.isFinite(days) && days > 0 ? days : 7) * 86_400_000;
+        const rows = by === "day" ? store.usageByDay(since) : store.usageByJob(since);
+        return json({ ok: true, by, rows });
+      }
+      if (pathname === "/notifications" && req.method === "GET") {
+        return json({ ok: true, notifications: store.listNotifications(50) });
+      }
+      const ackMatch = /^\/notifications\/([^/]+)\/ack$/.exec(pathname);
+      if (ackMatch && req.method === "POST") {
+        const id = decodeURIComponent(ackMatch[1] ?? "");
+        return json({ ok: store.ackNotification(id, now()) });
+      }
+      const eventMatch = /^\/events\/([^/]+)$/.exec(pathname);
+      if (eventMatch && req.method === "POST") {
+        const jobId = decodeURIComponent(eventMatch[1] ?? "");
+        const job = loadJobs().find((item) => item.id === jobId);
+        if (!job) return json({ ok: false, error: "job not found" }, 404);
+        if (job.trigger.kind !== "event") {
+          return json({ ok: false, error: "该任务不是 event 触发类型，拒绝外部事件驱动" }, 409);
+        }
+        const outcome = await executeJob(job, deps, { triggerKind: "event" });
+        return json({ ok: true, run: redactDeep(outcome, secrets) });
+      }
+      if (pathname === "/doctor" && req.method === "GET") {
+        const loaded = loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]);
+        const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+        return json({
+          ok: loaded.errors.length === 0,
+          home,
+          heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
+          jobs: loaded.jobs.length,
+          errors: loaded.errors,
+        });
+      }
+      return text("not found", 404);
+    },
+  });
+
+  return {
+    port: server.port ?? 0,
+    baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${server.port}`,
+    token,
+    store,
+    tickOnce,
+    stop: async () => {
+      clearInterval(heartbeat);
+      clearInterval(ticker);
+      if (inflightTick) {
+        try {
+          await inflightTick;
+        } catch {
+          void 0;
+        }
+      }
+      for (const entry of watchers.values()) entry.close();
+      watchers.clear();
+      try {
+        await digest.flush(true);
+      } catch (error) {
+        log("warn", "digest.flush_on_stop_error", { error: (error as Error).message });
+      }
+      scheduler.stop();
+      store.failStaleRuns(now() - 1000, now());
+      server.stop(true);
+      store.close();
+    },
+  };
+}

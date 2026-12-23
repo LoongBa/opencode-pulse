@@ -1,0 +1,699 @@
+import { Database } from "bun:sqlite";
+import { getZonedParts } from "./zoned.ts";
+import type {
+  FailureClass,
+  JobStatus,
+  PulseJob,
+  RunRecord,
+  RunStatus,
+  StepOutcome,
+  StepRecord,
+  TriggerKind,
+} from "./types.ts";
+
+export interface NewRunInput {
+  id: string;
+  jobId: string;
+  occurrenceId: string;
+  idempotencyKey: string;
+  triggerKind: TriggerKind;
+  attemptNo: number;
+  parentRunId?: string;
+  resumeFromStep?: string;
+  slot?: number;
+  startedAt: number;
+}
+
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    spec_yaml TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    rules_version INTEGER NOT NULL,
+    next_due_at INTEGER,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    iteration INTEGER NOT NULL DEFAULT 0,
+    source_path TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    trigger_kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    failure_class TEXT,
+    skipped_reason TEXT,
+    attempt_no INTEGER NOT NULL DEFAULT 1,
+    parent_run_id TEXT,
+    resume_from_step TEXT,
+    started_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost REAL NOT NULL DEFAULT 0,
+    summary TEXT,
+    session_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_runs_job_started ON runs(job_id, started_at);
+  CREATE TABLE IF NOT EXISTS steps (
+    run_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    runner TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    stdout TEXT NOT NULL DEFAULT '',
+    stderr TEXT NOT NULL DEFAULT '',
+    stdout_ref TEXT,
+    stderr_ref TEXT,
+    tokens_in INTEGER NOT NULL DEFAULT 0,
+    tokens_out INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    error_fingerprint TEXT,
+    failure_class TEXT,
+    error_message TEXT,
+    PRIMARY KEY (run_id, step_id)
+  );
+  CREATE TABLE IF NOT EXISTS kv_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS leases (
+    key TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+  );
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS notifications (
+    id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    run_id TEXT,
+    channel TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    fingerprint TEXT,
+    severity TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    suppressed INTEGER NOT NULL DEFAULT 0,
+    ack_at INTEGER,
+    delivery_state TEXT NOT NULL DEFAULT 'delivered'
+  );
+  CREATE INDEX IF NOT EXISTS idx_notifications_dedupe ON notifications(job_id, fingerprint, created_at);
+  CREATE INDEX IF NOT EXISTS idx_notifications_ack ON notifications(ack_at, created_at);
+  `,
+  `
+  ALTER TABLE runs ADD COLUMN slot INTEGER NOT NULL DEFAULT 0;
+  `,
+];
+
+interface JobRow {
+  id: string;
+  name: string;
+  spec_yaml: string;
+  enabled: number;
+  status: string;
+  rules_version: number;
+  next_due_at: number | null;
+  consecutive_failures: number;
+  iteration: number;
+  source_path: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+interface RunRow {
+  id: string;
+  job_id: string;
+  occurrence_id: string;
+  idempotency_key: string;
+  trigger_kind: string;
+  status: string;
+  failure_class: string | null;
+  skipped_reason: string | null;
+  attempt_no: number;
+  slot: number;
+  parent_run_id: string | null;
+  resume_from_step: string | null;
+  started_at: number;
+  finished_at: number | null;
+  tokens_in: number;
+  tokens_out: number;
+  cost: number;
+  summary: string | null;
+  session_id: string | null;
+}
+
+interface StepRow {
+  run_id: string;
+  step_id: string;
+  runner: string;
+  status: string;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  stdout_ref: string | null;
+  stderr_ref: string | null;
+  tokens_in: number;
+  tokens_out: number;
+  duration_ms: number;
+  error_fingerprint: string | null;
+  failure_class: string | null;
+  error_message: string | null;
+}
+
+function toRunRecord(row: RunRow): RunRecord {
+  return {
+    id: row.id,
+    jobId: row.job_id,
+    occurrenceId: row.occurrence_id,
+    idempotencyKey: row.idempotency_key,
+    triggerKind: row.trigger_kind as TriggerKind,
+    status: row.status as RunStatus,
+    failureClass: row.failure_class as FailureClass | null,
+    skippedReason: row.skipped_reason,
+    attemptNo: row.attempt_no,
+    slot: row.slot ?? 0,
+    parentRunId: row.parent_run_id,
+    resumeFromStep: row.resume_from_step,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    tokensIn: row.tokens_in,
+    tokensOut: row.tokens_out,
+    cost: row.cost,
+    summary: row.summary,
+    sessionId: row.session_id,
+  };
+}
+
+function toStepRecord(row: StepRow): StepRecord {
+  return {
+    runId: row.run_id,
+    stepId: row.step_id,
+    runner: row.runner as StepRecord["runner"],
+    status: row.status as StepRecord["status"],
+    exitCode: row.exit_code,
+    stdout: row.stdout,
+    stderr: row.stderr,
+    output: row.stdout,
+    tokensIn: row.tokens_in,
+    tokensOut: row.tokens_out,
+    durationMs: row.duration_ms,
+    failureClass: (row.failure_class as FailureClass | null) ?? undefined,
+    errorMessage: row.error_message ?? undefined,
+    stdoutRef: row.stdout_ref ?? undefined,
+    stderrRef: row.stderr_ref ?? undefined,
+  };
+}
+
+export class Store {
+  private readonly db: Database;
+  private readonly clock: () => number;
+
+  constructor(path: string, options: { now?: () => number } = {}) {
+    this.clock = options.now ?? (() => Date.now());
+    this.db = new Database(path, { create: true });
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.db.exec("PRAGMA busy_timeout = 3000;");
+    this.migrate();
+  }
+
+  private migrate(): void {
+    const applied = new Set<number>();
+    try {
+      const rows = this.db.query("SELECT version FROM schema_migrations").all() as Array<{ version: number }>;
+      for (const row of rows) applied.add(row.version);
+    } catch (error) {
+      if (!/no such table/i.test((error as Error).message)) throw error;
+      applied.clear();
+    }
+    for (let index = 0; index < MIGRATIONS.length; index++) {
+      const version = index + 1;
+      if (applied.has(version)) continue;
+      const sql = MIGRATIONS[index];
+      if (!sql) continue;
+      this.db.transaction(() => {
+        this.db.exec(sql);
+        this.db
+          .query("INSERT OR REPLACE INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+          .run(version, this.clock());
+      })();
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  upsertJob(job: PulseJob, specYaml: string, nextDueAt: number | null, now: number): void {
+    this.db
+      .query(
+        `INSERT INTO jobs (id, name, spec_yaml, enabled, status, rules_version, next_due_at,
+          consecutive_failures, iteration, source_path, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           spec_yaml = excluded.spec_yaml,
+           enabled = excluded.enabled,
+           rules_version = excluded.rules_version,
+           next_due_at = CASE
+             WHEN jobs.spec_yaml = excluded.spec_yaml THEN COALESCE(jobs.next_due_at, excluded.next_due_at)
+             ELSE excluded.next_due_at
+           END,
+           source_path = excluded.source_path,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        job.id,
+        job.name,
+        specYaml,
+        job.enabled ? 1 : 0,
+        job.status,
+        job.rulesVersion,
+        nextDueAt,
+        job.sourcePath ?? null,
+        now,
+        now,
+      );
+  }
+
+  getJobRow(id: string): JobRow | null {
+    return (this.db.query("SELECT * FROM jobs WHERE id = ?").get(id) as JobRow | null) ?? null;
+  }
+
+  listJobRows(): JobRow[] {
+    return this.db.query("SELECT * FROM jobs ORDER BY id").all() as JobRow[];
+  }
+
+  updateJobState(
+    id: string,
+    patch: {
+      status?: JobStatus;
+      nextDueAt?: number | null;
+      consecutiveFailures?: number;
+      iteration?: number;
+      enabled?: boolean;
+    },
+    now: number,
+  ): void {
+    const current = this.getJobRow(id);
+    if (!current) return;
+    const status = patch.status ?? (current.status as JobStatus);
+    const nextDueAt = patch.nextDueAt !== undefined ? patch.nextDueAt : current.next_due_at;
+    const failures = patch.consecutiveFailures ?? current.consecutive_failures;
+    const iteration = patch.iteration ?? current.iteration;
+    const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : current.enabled;
+    this.db
+      .query(
+        `UPDATE jobs SET status = ?, next_due_at = ?, consecutive_failures = ?, iteration = ?,
+          enabled = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(status, nextDueAt, failures, iteration, enabled, now, id);
+  }
+
+  removeJob(id: string): void {
+    this.db.query("DELETE FROM jobs WHERE id = ?").run(id);
+  }
+
+  insertRun(input: NewRunInput): { run: RunRecord; duplicated: boolean } {
+    const existing = this.db
+      .query("SELECT * FROM runs WHERE idempotency_key = ?")
+      .get(input.idempotencyKey) as RunRow | null;
+    if (existing) return { run: toRunRecord(existing), duplicated: true };
+    try {
+      this.db
+        .query(
+          `INSERT INTO runs (id, job_id, occurrence_id, idempotency_key, trigger_kind, status,
+            attempt_no, parent_run_id, resume_from_step, slot, started_at)
+           VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.id,
+          input.jobId,
+          input.occurrenceId,
+          input.idempotencyKey,
+          input.triggerKind,
+          input.attemptNo,
+          input.parentRunId ?? null,
+          input.resumeFromStep ?? null,
+          input.slot ?? 0,
+          input.startedAt,
+        );
+    } catch (error) {
+      const raced = this.db
+        .query("SELECT * FROM runs WHERE idempotency_key = ?")
+        .get(input.idempotencyKey) as RunRow | null;
+      if (raced) return { run: toRunRecord(raced), duplicated: true };
+      throw error;
+    }
+    const row = this.db.query("SELECT * FROM runs WHERE id = ?").get(input.id) as RunRow;
+    return { run: toRunRecord(row), duplicated: false };
+  }
+
+  finishRun(
+    id: string,
+    patch: {
+      status: RunStatus;
+      failureClass?: FailureClass;
+      skippedReason?: string;
+      finishedAt: number;
+      tokensIn: number;
+      tokensOut: number;
+      summary: string;
+      sessionId?: string;
+    },
+  ): void {
+    this.db
+      .query(
+        `UPDATE runs SET status = ?, failure_class = ?, skipped_reason = ?, finished_at = ?,
+          tokens_in = ?, tokens_out = ?, summary = ?, session_id = COALESCE(?, session_id)
+         WHERE id = ?`,
+      )
+      .run(
+        patch.status,
+        patch.failureClass ?? null,
+        patch.skippedReason ?? null,
+        patch.finishedAt,
+        patch.tokensIn,
+        patch.tokensOut,
+        patch.summary,
+        patch.sessionId ?? null,
+        id,
+      );
+  }
+
+  getRun(id: string): RunRecord | null {
+    const row = this.db.query("SELECT * FROM runs WHERE id = ?").get(id) as RunRow | null;
+    return row ? toRunRecord(row) : null;
+  }
+
+  findRunByIdempotencyKey(key: string): RunRecord | null {
+    const row = this.db.query("SELECT * FROM runs WHERE idempotency_key = ?").get(key) as RunRow | null;
+    return row ? toRunRecord(row) : null;
+  }
+
+  listRuns(jobId: string, limit = 20): RunRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?")
+      .all(jobId, limit) as RunRow[];
+    return rows.map(toRunRecord);
+  }
+
+  listRecentRuns(limit = 20): RunRecord[] {
+    const rows = this.db
+      .query("SELECT * FROM runs ORDER BY started_at DESC LIMIT ?")
+      .all(limit) as RunRow[];
+    return rows.map(toRunRecord);
+  }
+
+  insertStep(runId: string, outcome: StepOutcome, tokensIn: number, tokensOut: number, fingerprint?: string): void {
+    this.db
+      .query(
+        `INSERT INTO steps (run_id, step_id, runner, status, exit_code, stdout, stderr,
+          stdout_ref, stderr_ref, tokens_in, tokens_out, duration_ms, error_fingerprint, failure_class, error_message)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id, step_id) DO UPDATE SET
+           status = excluded.status,
+           exit_code = excluded.exit_code,
+           stdout = excluded.stdout,
+           stderr = excluded.stderr,
+           stdout_ref = excluded.stdout_ref,
+           stderr_ref = excluded.stderr_ref,
+           tokens_in = excluded.tokens_in,
+           tokens_out = excluded.tokens_out,
+           duration_ms = excluded.duration_ms,
+           error_fingerprint = excluded.error_fingerprint,
+           failure_class = excluded.failure_class,
+           error_message = excluded.error_message`,
+      )
+      .run(
+        runId,
+        outcome.stepId,
+        outcome.runner,
+        outcome.status,
+        outcome.exitCode,
+        outcome.stdout,
+        outcome.stderr,
+        outcome.stdoutRef ?? null,
+        outcome.stderrRef ?? null,
+        tokensIn,
+        tokensOut,
+        outcome.durationMs,
+        fingerprint ?? null,
+        outcome.failureClass ?? null,
+        outcome.errorMessage ?? null,
+      );
+  }
+
+  listSteps(runId: string): StepRecord[] {
+    const rows = this.db.query("SELECT * FROM steps WHERE run_id = ? ORDER BY rowid").all(runId) as StepRow[];
+    return rows.map(toStepRecord);
+  }
+
+  kvGet(key: string): string | null {
+    const row = this.db.query("SELECT value FROM kv_state WHERE key = ?").get(key) as { value: string } | null;
+    return row?.value ?? null;
+  }
+
+  kvSet(key: string, value: string, now: number): void {
+    this.db
+      .query(
+        `INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(key, value, now);
+  }
+
+  sumTokensSince(jobId: string, since: number): number {
+    const row = this.db
+      .query("SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS total FROM runs WHERE job_id = ? AND started_at >= ?")
+      .get(jobId, since) as { total: number } | null;
+    return row?.total ?? 0;
+  }
+
+  countOccurrencesSince(jobId: string, since: number): number {
+    const row = this.db
+      .query("SELECT COUNT(DISTINCT occurrence_id) AS total FROM runs WHERE job_id = ? AND started_at >= ?")
+      .get(jobId, since) as { total: number } | null;
+    return row?.total ?? 0;
+  }
+
+  usageByJob(since: number): Array<{ key: string; runs: number; tokensIn: number; tokensOut: number }> {
+    return this.db
+      .query(
+        `SELECT job_id AS key, COUNT(*) AS runs,
+                COALESCE(SUM(tokens_in), 0) AS tokensIn,
+                COALESCE(SUM(tokens_out), 0) AS tokensOut
+         FROM runs WHERE started_at >= ? GROUP BY job_id ORDER BY (tokensIn + tokensOut) DESC`,
+      )
+      .all(since) as Array<{ key: string; runs: number; tokensIn: number; tokensOut: number }>;
+  }
+
+  usageByDay(since: number, zone?: string): Array<{ key: string; runs: number; tokensIn: number; tokensOut: number }> {
+    const rows = this.db
+      .query("SELECT started_at, tokens_in, tokens_out FROM runs WHERE started_at >= ? ORDER BY started_at ASC")
+      .all(since) as Array<{ started_at: number; tokens_in: number; tokens_out: number }>;
+    const buckets = new Map<string, { runs: number; tokensIn: number; tokensOut: number }>();
+    for (const row of rows) {
+      const parts = getZonedParts(row.started_at, zone);
+      const key = `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
+      const bucket = buckets.get(key) ?? { runs: 0, tokensIn: 0, tokensOut: 0 };
+      bucket.runs += 1;
+      bucket.tokensIn += row.tokens_in;
+      bucket.tokensOut += row.tokens_out;
+      buckets.set(key, bucket);
+    }
+    return [...buckets.entries()]
+      .map(([key, value]) => ({ key, ...value }))
+      .sort((a, b) => a.key.localeCompare(b.key));
+  }
+
+  recentFingerprints(jobId: string, limit: number): string[] {
+    const rows = this.db
+      .query(
+        `SELECT fp FROM (
+           SELECT fp, started_at FROM (
+             SELECT s.error_fingerprint AS fp, r.started_at AS started_at,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY r.occurrence_id ORDER BY r.attempt_no DESC, r.started_at DESC
+                    ) AS rn
+             FROM steps s JOIN runs r ON r.id = s.run_id
+             WHERE r.job_id = ? AND s.error_fingerprint IS NOT NULL
+           ) WHERE rn = 1
+           ORDER BY started_at DESC LIMIT ?
+         ) ORDER BY started_at ASC`,
+      )
+      .all(jobId, limit) as Array<{ fp: string }>;
+    return rows.map((row) => row.fp);
+  }
+
+  acquireLease(key: string, holder: string, ttlSec: number, now: number): boolean {
+    const result = this.db
+      .query(
+        `INSERT INTO leases (key, holder, expires_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at
+         WHERE leases.expires_at <= ? OR leases.holder = excluded.holder`,
+      )
+      .run(key, holder, now + ttlSec * 1000, now);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  releaseLease(key: string, holder: string): void {
+    this.db.query("DELETE FROM leases WHERE key = ? AND holder = ?").run(key, holder);
+  }
+
+  hasLease(key: string, now: number): boolean {
+    const row = this.db.query("SELECT expires_at FROM leases WHERE key = ?").get(key) as
+      | { expires_at: number }
+      | null;
+    return row !== null && row.expires_at > now;
+  }
+
+  recordNotification(input: {
+    id: string;
+    jobId: string;
+    runId: string;
+    channel: string;
+    kind: string;
+    fingerprint?: string;
+    severity: string;
+    createdAt: number;
+    suppressed: boolean;
+    ackAt?: number;
+    deliveryState?: "delivered" | "failed" | "suppressed";
+  }): void {
+    this.db
+      .query(
+        `INSERT INTO notifications (id, job_id, run_id, channel, kind, fingerprint, severity, created_at, suppressed, ack_at, delivery_state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.jobId,
+        input.runId,
+        input.channel,
+        input.kind,
+        input.fingerprint ?? null,
+        input.severity,
+        input.createdAt,
+        input.suppressed ? 1 : 0,
+        input.ackAt ?? null,
+        input.deliveryState ?? (input.suppressed ? "suppressed" : "delivered"),
+      );
+  }
+
+  findRecentNotification(
+    jobId: string,
+    fingerprint: string,
+    since: number,
+  ): { id: string; createdAt: number } | null {
+    const row = this.db
+      .query(
+        `SELECT id, created_at AS createdAt FROM notifications
+         WHERE job_id = ? AND fingerprint = ? AND suppressed = 0 AND created_at >= ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(jobId, fingerprint, since) as { id: string; createdAt: number } | null;
+    return row ?? null;
+  }
+
+  listNotifications(limit = 20): Array<{
+    id: string;
+    jobId: string;
+    runId: string;
+    severity: string;
+    kind: string;
+    fingerprint: string | null;
+    createdAt: number;
+    suppressed: boolean;
+    ackAt: number | null;
+  }> {
+    const rows = this.db
+      .query(
+        `SELECT id, job_id AS jobId, run_id AS runId, severity, kind, fingerprint,
+                created_at AS createdAt, suppressed, ack_at AS ackAt
+         FROM notifications ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(limit) as Array<{
+      id: string;
+      jobId: string;
+      runId: string;
+      severity: string;
+      kind: string;
+      fingerprint: string | null;
+      createdAt: number;
+      suppressed: number;
+      ackAt: number | null;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      jobId: row.jobId,
+      runId: row.runId,
+      severity: row.severity,
+      kind: row.kind,
+      fingerprint: row.fingerprint,
+      createdAt: row.createdAt,
+      suppressed: row.suppressed === 1,
+      ackAt: row.ackAt,
+    }));
+  }
+
+  ackNotification(id: string, now: number): boolean {
+    const result = this.db.query("UPDATE notifications SET ack_at = ? WHERE id = ?").run(now, id);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  pendingAcks(olderThan: number): Array<{ id: string; jobId: string; severity: string; createdAt: number }> {
+    return this.db
+      .query(
+        `SELECT id, job_id AS jobId, severity, created_at AS createdAt
+         FROM notifications WHERE severity = 'critical' AND ack_at IS NULL AND suppressed = 0
+           AND delivery_state = 'delivered' AND created_at <= ?
+         ORDER BY created_at ASC`,
+      )
+      .all(olderThan) as Array<{ id: string; jobId: string; severity: string; createdAt: number }>;
+  }
+  failStaleRuns(cutoff: number, now: number): number {
+    const result = this.db
+      .query(
+        `UPDATE runs SET status = 'failed', failure_class = 'interrupted', finished_at = ?,
+           summary = COALESCE(summary, 'interrupted')
+         WHERE status IN ('running','queued') AND started_at < ?`,
+      )
+      .run(now, cutoff);
+    return Number(result.changes ?? 0);
+  }
+
+  vacuum(): void {
+    this.db.exec("VACUUM;");
+  }
+
+  prune(now: number, retentionMs: number): number {
+    const cutoff = now - retentionMs;
+    let removed = 0;
+    this.db.transaction(() => {
+      this.db
+        .query(
+          `DELETE FROM steps WHERE run_id IN (
+             SELECT id FROM runs WHERE started_at < ? AND status NOT IN ('running','queued')
+           )`,
+        )
+        .run(cutoff);
+      const result = this.db
+        .query("DELETE FROM runs WHERE started_at < ? AND status NOT IN ('running','queued')")
+        .run(cutoff);
+      removed = Number(result.changes ?? 0);
+    })();
+    return removed;
+  }
+}

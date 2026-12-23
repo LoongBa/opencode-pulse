@@ -1,0 +1,622 @@
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+  Store,
+  computeNextDue,
+  createLoopJob,
+  describeCron,
+  executeJob,
+  jobToYaml,
+  loadJobsFromDirs,
+  getZonedParts,
+  nextCronRuns,
+  redactKnown,
+  dayStart,
+  saveJobFile,
+  shellRunner,
+  builtinRunner,
+  httpRunner,
+  llmRunner,
+  createGovernedNotifier,
+  installGitHook,
+  removeGitHook,
+  resolveRepoRoot,
+  validateJob,
+  parseJobYaml,
+} from "@pulse/core";
+import type { EngineDeps, PulseJob, RunRecord, RunnerKind, StepRecord } from "@pulse/core";
+import { daemonEntryPath, installService, serviceSpecFor } from "../../daemon/src/install.ts";
+import { loadOrCreateToken, startDaemon } from "../../daemon/src/server.ts";
+
+const HOME = process.env.PULSE_HOME ?? join(homedir(), ".config", "opencode", "pulse");
+const DB_PATH = process.env.PULSE_DB ?? join(HOME, "pulse.db");
+const JOBS_DIR = join(HOME, "jobs");
+const ARTIFACTS = join(HOME, "artifacts");
+const REPO_JOBS_DIR = join(process.cwd(), ".pulse", "jobs");
+
+const secrets = (process.env.PULSE_SECRETS ?? "").split(",").filter((item) => item.trim().length >= 4);
+
+function log(level: string, event: string, fields?: Record<string, unknown>): void {
+  const payload = fields ? ` ${JSON.stringify(fields)}` : "";
+  process.stderr.write(`${new Date().toISOString()} ${level} ${event}${redactKnown(payload, secrets)}\n`);
+}
+
+function loadJobs(): { jobs: PulseJob[]; errors: Array<{ path: string; errors: string[] }> } {
+  return loadJobsFromDirs([REPO_JOBS_DIR, JOBS_DIR]);
+}
+
+function sync(jobs: PulseJob[], store: Store, now: number): void {
+  for (const job of jobs) store.upsertJob(job, jobToYaml(job), computeNextDue(job, now), now);
+}
+
+function engineDeps(store: Store): EngineDeps {
+  const runners: Partial<Record<RunnerKind, typeof shellRunner>> = {
+    shell: shellRunner,
+    builtin: builtinRunner,
+    http: httpRunner,
+    llm: llmRunner,
+  };
+  return {
+    now: () => Date.now(),
+    store,
+    runners,
+    log,
+    notify: createGovernedNotifier({ store, log, now: () => Date.now(), secrets }),
+    workdir: () => process.cwd(),
+    artifactsRoot: ARTIFACTS,
+    env: process.env as Record<string, string>,
+    secrets,
+  };
+}
+
+function pad(text: string, width: number): string {
+  if (text.length >= width) return text.slice(0, width);
+  return text + " ".repeat(width - text.length);
+}
+
+function formatTime(ms: number | null): string {
+  if (ms === null) return "-";
+  const date = new Date(ms);
+  const pad2 = (value: number): string => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+}
+
+function printJobTable(jobs: PulseJob[], store: Store, now: number): void {
+  process.stdout.write(
+    `${pad("ID", 22)}${pad("NAME", 20)}${pad("KIND", 10)}${pad("STATUS", 10)}${pad("NEXT", 21)}${pad("TODAY TOKENS", 12)}\n`,
+  );
+  for (const job of jobs) {
+    const row = store.getJobRow(job.id);
+    const status = row?.status ?? job.status;
+    const next = row?.next_due_at ?? computeNextDue(job, now);
+    const tokens = store.sumTokensSince(job.id, dayStart(now, job.trigger.timezone));
+    process.stdout.write(
+      `${pad(job.id, 22)}${pad(job.name, 20)}${pad(job.trigger.kind, 10)}${pad(status, 10)}${pad(formatTime(next), 21)}${pad(String(tokens), 12)}\n`,
+    );
+  }
+}
+
+function printRuns(runs: RunRecord[], store: Store): void {
+  if (runs.length === 0) {
+    process.stdout.write("(无运行记录)\n");
+    return;
+  }
+  process.stdout.write(
+    `${pad("RUN", 10)}${pad("STATUS", 11)}${pad("ATTEMPT", 9)}${pad("STARTED", 21)}${pad("TOKENS", 8)}${pad("SUMMARY", 40)}\n`,
+  );
+  for (const run of runs) {
+    process.stdout.write(
+      `${pad(run.id.slice(0, 8), 10)}${pad(run.status, 11)}${pad(String(run.attemptNo), 9)}${pad(formatTime(run.startedAt), 21)}${pad(String(run.tokensIn + run.tokensOut), 8)}${pad(redactKnown(run.summary ?? "", secrets), 40)}\n`,
+    );
+    const steps: StepRecord[] = store.listSteps(run.id);
+    for (const step of steps) {
+      process.stdout.write(
+        `  ${pad(step.stepId, 14)}${pad(step.status, 10)}${pad(`exit=${step.exitCode ?? "-"}`, 10)}${pad(`${step.durationMs}ms`, 10)}${step.errorMessage ?? ""}\n`,
+      );
+    }
+  }
+}
+
+function usage(): void {
+  process.stdout.write(
+    [
+      "用法：pulse <command>",
+      "",
+      "  list                                列出任务与状态",
+      "  status                              汇总状态与心跳",
+      "  add <file.yaml>                     校验并纳入任务目录",
+      "  new-loop --every 3m --verify \"cmd\" --max 8 <prompt>",
+      "  run <job-id> [--dry]                立即执行（--dry 不执行副作用）",
+      "  logs <job-id> [limit]               运行历史与步骤",
+      "  usage [--by job|day] [--days 7] [--tz <zone>] [--json]  用量报表（tokens，不是成本）",
+      "  retry <run-id> [--from step] [--rerun]",
+      "  explain \"<cron>\" [--tz Asia/Shanghai]  解释表达式与未来 5 次触发",
+      "  doctor                              环境与任务自检",
+      "  daemon start|stop|install [--apply]|status pulsed（start=前台，install=后台保活）",
+      "  hook install|remove [--hook pre-push|post-commit] [--job <id>]  安装 git 钩子",
+      "",
+    ].join("\n"),
+  );
+}
+
+function parseFlags(argv: string[]): { positional: string[]; flags: Record<string, string | boolean> } {
+  const positional: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg) continue;
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        flags[key] = next;
+        i += 1;
+      } else {
+        flags[key] = true;
+      }
+      continue;
+    }
+    positional.push(arg);
+  }
+  return { positional, flags };
+}
+
+async function cmdList(store: Store, now: number): Promise<number> {
+  const { jobs, errors } = loadJobs();
+  for (const error of errors) process.stderr.write(`job 加载失败 ${error.path}: ${error.errors.join("; ")}\n`);
+  sync(jobs, store, now);
+  printJobTable(jobs, store, now);
+  return errors.length === 0 ? 0 : 1;
+}
+
+async function cmdStatus(store: Store, now: number): Promise<number> {
+  const { jobs } = loadJobs();
+  sync(jobs, store, now);
+  const rows = store.listJobRows();
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(row.status, (counts.get(row.status) ?? 0) + 1);
+  const heartbeat = store.kvGet("heartbeat_at");
+  const age = heartbeat ? Math.round((now - Number(heartbeat)) / 1000) : null;
+  process.stdout.write(`任务总数：${rows.length}\n`);
+  for (const [status, count] of counts) process.stdout.write(`  ${status}: ${count}\n`);
+  process.stdout.write(`心跳：${age === null ? "无（v1.0 为按需执行，无常驻进程）" : `${age}s 前`}\n`);
+  const recent = store.listRecentRuns(5);
+  process.stdout.write("\n最近运行：\n");
+  printRuns(recent, store);
+  return 0;
+}
+
+async function cmdAdd(path: string, store: Store, now: number): Promise<number> {
+  if (!existsSync(path)) {
+    process.stderr.write(`文件不存在：${path}\n`);
+    return 2;
+  }
+  const text = await Bun.file(path).text();
+  const result = parseJobYaml(text);
+  if (!result.ok || !result.job) {
+    process.stderr.write(`校验失败：\n- ${result.errors.join("\n- ")}\n`);
+    return 1;
+  }
+  const saved = saveJobFile(JOBS_DIR, result.job);
+  store.upsertJob(result.job, jobToYaml(result.job), computeNextDue(result.job, now), now);
+  process.stdout.write(`已纳入：${saved}\n`);
+  return 0;
+}
+
+function pickJob(jobs: PulseJob[], id: string): PulseJob | null {
+  return jobs.find((job) => job.id === id) ?? null;
+}
+
+async function cmdRun(store: Store, id: string, dry: boolean): Promise<number> {
+  const now = Date.now();
+  const { jobs, errors } = loadJobs();
+  if (errors.length > 0) {
+    for (const error of errors) process.stderr.write(`job 加载失败 ${error.path}: ${error.errors.join("; ")}\n`);
+  }
+  const job = pickJob(jobs, id);
+  if (!job) {
+    process.stderr.write(`找不到任务：${id}\n`);
+    return 2;
+  }
+  sync([job], store, now);
+  const outcome = await executeJob(job, engineDeps(store), { dryRun: dry, triggerKind: "manual" });
+  process.stdout.write(`run=${outcome.runId} status=${outcome.status}${outcome.skippedReason ? ` reason=${outcome.skippedReason}` : ""}\n`);
+  for (const step of outcome.steps) {
+    process.stdout.write(
+      `  ${pad(step.stepId, 14)}${pad(step.status, 10)}exit=${step.exitCode ?? "-"} ${step.durationMs}ms ${redactKnown(step.errorMessage ?? "", secrets)}\n`,
+    );
+    if (dry) {
+      const preview = redactKnown(step.output, secrets).split("\n").slice(0, 6).join("\n    ");
+      if (preview) process.stdout.write(`    ${preview}\n`);
+    }
+  }
+  return outcome.status === "succeeded" || outcome.status === "noop" || outcome.status === "skipped" ? 0 : 1;
+}
+
+async function cmdLogs(store: Store, id: string, limit: number): Promise<number> {
+  const runs = store.listRuns(id, limit);
+  printRuns(runs, store);
+  return 0;
+}
+
+async function cmdRetry(store: Store, runId: string, fromStep: string | undefined, rerun: boolean): Promise<number> {
+  const run = store.getRun(runId);
+  if (!run) {
+    process.stderr.write(`找不到运行记录：${runId}\n`);
+    return 2;
+  }
+  const { jobs } = loadJobs();
+  const job = pickJob(jobs, run.jobId);
+  if (!job) {
+    process.stderr.write(`找不到任务定义：${run.jobId}\n`);
+    return 2;
+  }
+  const resumeFrom = rerun ? undefined : (fromStep ?? run.resumeFromStep ?? undefined);
+  const outcome = await executeJob(job, engineDeps(store), {
+    scheduledAt: run.startedAt,
+    attemptNo: run.attemptNo + 1,
+    parentRunId: run.id,
+    resumeFromStep: resumeFrom,
+    triggerKind: run.triggerKind,
+  });
+  process.stdout.write(
+    `retry run=${outcome.runId} status=${outcome.status} attempt=${outcome.attemptNo} parent=${run.id}\n`,
+  );
+  for (const step of outcome.steps) {
+    process.stdout.write(`  ${pad(step.stepId, 14)}${pad(step.status, 10)}${redactKnown(step.errorMessage ?? "", secrets)}\n`);
+  }
+  return outcome.status === "succeeded" || outcome.status === "noop" ? 0 : 1;
+}
+
+function formatInZone(ms: number, zone?: string): string {
+  const parts = getZonedParts(ms, zone);
+  const pad2 = (value: number): string => String(value).padStart(2, "0");
+  return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)} ${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}`;
+}
+
+async function cmdExplain(expr: string, zone?: string): Promise<number> {
+  try {
+    process.stdout.write(`表达式：${expr}\n含义：${describeCron(expr, zone)}\n时区：${zone ?? "系统时区"}\n未来 5 次：\n`);
+    for (const at of nextCronRuns(expr, Date.now(), 5, zone)) {
+      process.stdout.write(`  ${formatInZone(at, zone)}\n`);
+    }
+    return 0;
+  } catch (error) {
+    process.stderr.write(`无法解析：${(error as Error).message}\n`);
+    return 2;
+  }
+}
+
+async function cmdDaemon(rest: string[]): Promise<number> {
+  const [sub, ...flagsList] = rest;
+  const home = HOME;
+  if (sub === "install") {
+    const apply = flagsList.includes("--apply");
+    const spec = serviceSpecFor(daemonEntryPath(), home);
+    const result = installService(spec, apply);
+    process.stdout.write(result.content);
+    process.stdout.write(`\n# 平台：${result.platform}${result.applied ? "（已写入文件）" : "（未写入，仅打印）"}\n`);
+    process.stdout.write(`# ${result.instructions}\n`);
+    return 0;
+  }
+  if (sub === "start" || sub === "run") {
+    const port = Number(process.env.PULSE_PORT ?? "8787");
+    const handle = await startDaemon({ home, port });
+    const pidPath = join(home, "pulsed.pid");
+    await Bun.write(pidPath, String(process.pid));
+    process.stdout.write(`pulsed 前台运行中 http://127.0.0.1:${port}（Ctrl+C 停止；后台保活请用 pulse daemon install --apply）\n`);
+    const shutdown = async (): Promise<void> => {
+      await handle.stop();
+      try {
+        await Bun.write(pidPath, "");
+      } catch {
+        void 0;
+      }
+      process.exit(0);
+    };
+    process.on("SIGINT", () => {
+      void shutdown();
+    });
+    process.on("SIGTERM", () => {
+      void shutdown();
+    });
+    await new Promise(() => {});
+    return 0;
+  }  if (sub === "stop") {
+    const pidPath = join(home, "pulsed.pid");
+    let pid = 0;
+    try {
+      pid = Number((await Bun.file(pidPath).text()).trim());
+    } catch {
+      pid = 0;
+    }
+    if (!Number.isFinite(pid) || pid <= 0) {
+      process.stderr.write("pulsed 未在运行（无 pid 文件）\n");
+      return 3;
+    }
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch {
+      alive = false;
+    }
+    if (!alive) {
+      await Bun.write(pidPath, "");
+      process.stderr.write(`pid=${pid} 已不存在，已清理 pid 文件\n`);
+      return 3;
+    }
+    process.kill(pid, "SIGTERM");
+    for (let i = 0; i < 25; i++) {
+      await Bun.sleep(200);
+      try {
+        process.kill(pid, 0);
+      } catch {
+        break;
+      }
+    }
+    process.stdout.write(`已停止 pid=${pid}\n`);
+    return 0;
+  }
+  if (sub === "status") {
+    const token = loadOrCreateToken(home);
+    try {
+      const port = process.env.PULSE_PORT ?? "8787";
+      const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) });
+      process.stdout.write(`${await response.text()}\n`);
+      return response.ok ? 0 : 1;
+    } catch {
+      const probe = await fetch(`http://127.0.0.1:${process.env.PULSE_PORT ?? "8787"}/health`, {
+        headers: { "x-pulse-token": token },
+        signal: AbortSignal.timeout(1000),
+      }).catch(() => null);
+      process.stdout.write(probe ? `${await probe.text()}\n` : "pulsed 未在运行（或端口不是 8787）\n");
+      return probe ? 0 : 3;
+    }
+  }
+  process.stderr.write("用法：pulse daemon start | stop | install [--apply] | status\n");
+  return 2;
+}
+
+async function cmdUsage(store: Store, by: string, days: number, options: { zone?: string; json?: boolean } = {}): Promise<number> {
+  const since = Date.now() - days * 86_400_000;
+  const rows = by === "day" ? store.usageByDay(since, options.zone) : store.usageByJob(since);
+  if (options.json) {
+    const totals = rows.reduce(
+      (acc, row) => ({
+        runs: acc.runs + row.runs,
+        tokensIn: acc.tokensIn + row.tokensIn,
+        tokensOut: acc.tokensOut + row.tokensOut,
+      }),
+      { runs: 0, tokensIn: 0, tokensOut: 0 },
+    );
+    process.stdout.write(
+      `${JSON.stringify({ by, days, zone: options.zone ?? "system", rows, totals, pricedCost: null }, null, 2)}\n`,
+    );
+    return 0;
+  }
+  const keyWidth = Math.max(24, ...rows.map((row) => row.key.length + 2));
+  process.stdout.write(
+    `${pad(by === "day" ? "DAY" : "JOB", keyWidth)}${pad("ATTEMPTS", 10)}${pad("TOKENS_IN", 12)}${pad("TOKENS_OUT", 12)}${pad("TOTAL", 10)}\n`,
+  );
+  let totalIn = 0;
+  let totalOut = 0;
+  for (const row of rows) {
+    totalIn += row.tokensIn;
+    totalOut += row.tokensOut;
+    process.stdout.write(
+      `${pad(row.key, keyWidth)}${pad(String(row.runs), 10)}${pad(String(row.tokensIn), 12)}${pad(String(row.tokensOut), 12)}${pad(String(row.tokensIn + row.tokensOut), 10)}\n`,
+    );
+  }
+  process.stdout.write(
+    `${pad("合计", keyWidth)}${pad("", 10)}${pad(String(totalIn), 12)}${pad(String(totalOut), 12)}${pad(String(totalIn + totalOut), 10)}\n`,
+  );
+  process.stdout.write("说明：ATTEMPTS 含自动重试；未接入价目表，仅统计 tokens，runs.cost 不计入；按日分组用当前系统时区偏移近似。\n");
+  return 0;
+}
+
+async function cmdDoctor(store: Store, now: number): Promise<number> {
+  const { jobs, errors } = loadJobs();
+  let problems = 0;
+  process.stdout.write(`PULSE_HOME: ${HOME}\n`);
+  process.stdout.write(`DB: ${existsSync(DB_PATH) ? DB_PATH : "（尚未创建）"}\n`);
+  process.stdout.write(`任务目录: ${REPO_JOBS_DIR} | ${JOBS_DIR}\n`);
+  process.stdout.write(`任务数：${jobs.length}\n`);
+  for (const error of errors) {
+    problems += 1;
+    process.stdout.write(`  [ERR] ${error.path}: ${error.errors.join("; ")}\n`);
+  }
+  const emit = Bun.which("git");
+  if (!emit) {
+    process.stdout.write("  [WARN] 未检测到 git，git 条件不可用\n");
+  }
+  for (const job of jobs) {
+    if (job.requires) {
+      for (const binary of job.requires) {
+        if (!Bun.which(binary)) {
+          problems += 1;
+          process.stdout.write(`  [ERR] ${job.id} 缺少依赖二进制：${binary}\n`);
+        }
+      }
+    }
+    if (job.status === "tripped") {
+      process.stdout.write(`  [WARN] ${job.id} 处于 tripped，需人工 resume\n`);
+    }
+    const runs = store.listRuns(job.id, 1);
+    if (job.guard.expectRunWithin && runs.length > 0) {
+      const last = runs[0];
+      if (last) {
+        const expected = Number(job.guard.expectRunWithin.replace(/[^0-9]/g, "")) * 60_000;
+        if (now - last.startedAt > expected) {
+          problems += 1;
+          process.stdout.write(`  [ERR] ${job.id} 超过 expectRunWithin 未运行\n`);
+        }
+      }
+    }
+  }
+  process.stdout.write(problems === 0 ? "自检通过\n" : `自检发现 ${problems} 个问题\n`);
+  return problems === 0 ? 0 : 1;
+}
+
+async function cmdNewLoop(argv: string[], store: Store, now: number): Promise<number> {
+  const { positional, flags } = parseFlags(argv);
+  const prompt = positional.join(" ").trim();
+  if (prompt === "") {
+    process.stderr.write("缺少 prompt\n");
+    return 2;
+  }
+  const every = typeof flags.every === "string" ? flags.every : "3m";
+  const match = /^(\d+)([smh])$/.exec(every);
+  if (!match) {
+    process.stderr.write(`--every 非法：${every}（支持 30s / 3m / 1h）\n`);
+    return 2;
+  }
+  const amount = Number(match[1]);
+  const unit = match[2];
+  const factor = unit === "s" ? 1 : unit === "m" ? 60 : 3600;
+  const id = `loop-${Date.now().toString(36)}`;
+  try {
+    const job = createLoopJob({
+      id,
+      name: id,
+      intervalSec: amount * factor,
+      prompt,
+      verifyCommand: typeof flags.verify === "string" ? flags.verify : undefined,
+      maxIterations: typeof flags.max === "string" ? Number(flags.max) : 8,
+      sessionId: typeof flags.session === "string" ? flags.session : undefined,
+      expiresAt: new Date(now + 24 * 3600_000).toISOString(),
+      workdir: process.cwd(),
+    });
+    const check = validateJob(job);
+    if (!check.ok) {
+      process.stderr.write(`生成失败：${check.errors.join("; ")}\n`);
+      return 1;
+    }
+    saveJobFile(JOBS_DIR, job);
+    store.upsertJob(job, jobToYaml(job), computeNextDue(job, now), now);
+    process.stdout.write(`已创建 ${job.id}（每 ${amount}${unit}，最多 ${job.guard.maxIterations} 轮）\n`);
+    return 0;
+  } catch (error) {
+    process.stderr.write(`创建失败：${(error as Error).message}\n`);
+    return 1;
+  }
+}
+
+async function main(argv: string[]): Promise<number> {
+  const [command, ...rest] = argv;
+  if (!command || command === "help" || command === "--help") {
+    usage();
+    return 0;
+  }
+  const store = new Store(DB_PATH);
+  const now = Date.now();
+  try {
+    switch (command) {
+      case "list":
+        return await cmdList(store, now);
+      case "status":
+        return await cmdStatus(store, now);
+      case "add": {
+        const path = rest[0];
+        if (!path) {
+          usage();
+          return 2;
+        }
+        return await cmdAdd(path, store, now);
+      }
+      case "new-loop":
+        return await cmdNewLoop(rest, store, now);
+      case "run": {
+        const { positional, flags } = parseFlags(rest);
+        const id = positional[0];
+        if (!id) {
+          usage();
+          return 2;
+        }
+        return await cmdRun(store, id, flags.dry === true);
+      }
+      case "logs": {
+        const [id, limit] = rest;
+        if (!id) {
+          usage();
+          return 2;
+        }
+        return await cmdLogs(store, id, limit ? Number(limit) : 20);
+      }
+      case "retry": {
+        const { positional, flags } = parseFlags(rest);
+        const runId = positional[0];
+        if (!runId) {
+          usage();
+          return 2;
+        }
+        const from = typeof flags.from === "string" ? flags.from : undefined;
+        return await cmdRetry(store, runId, from, flags.rerun === true);
+      }
+      case "explain": {
+        const { positional, flags } = parseFlags(rest);
+        const expr = positional.join(" ");
+        if (!expr) {
+          usage();
+          return 2;
+        }
+        return await cmdExplain(expr, typeof flags.tz === "string" ? flags.tz : undefined);
+      }
+      case "usage":
+      case "cost": {
+        const { flags } = parseFlags(rest);
+        const by = typeof flags.by === "string" ? flags.by : "job";
+        const days = typeof flags.days === "string" ? Number(flags.days) : 7;
+        const zone = typeof flags.tz === "string" ? flags.tz : undefined;
+        const json = flags.json === true;
+        if (by !== "job" && by !== "day") {
+          process.stderr.write(`--by 仅支持 job|day\n`);
+          return 2;
+        }
+        if (command === "cost") process.stderr.write("提示：cost 已更名为 usage（无价目表时不展示成本）\n");
+        return await cmdUsage(store, by, Number.isFinite(days) && days > 0 ? days : 7, { zone, json });
+      }
+      case "doctor":
+        return await cmdDoctor(store, now);
+      case "daemon":
+        store.close();
+        return await cmdDaemon(rest);
+      case "hook": {
+        const { positional, flags } = parseFlags(rest);
+        const action = positional[0] ?? "install";
+        const hookName = typeof flags.hook === "string" ? flags.hook : "pre-push";
+        if (hookName !== "pre-push" && hookName !== "post-commit") {
+          process.stderr.write("--hook 仅支持 pre-push | post-commit\n");
+          store.close();
+          return 2;
+        }
+        const repoRoot = resolveRepoRoot(process.cwd());
+        if (!repoRoot) {
+          process.stderr.write("当前目录不是 git 仓库\n");
+          store.close();
+          return 2;
+        }
+        if (action === "remove") {
+          const removed = removeGitHook(repoRoot, hookName);
+          process.stdout.write(removed ? `已移除 ${hookName} 钩子\n` : `未找到由 pulse 管理的 ${hookName} 钩子\n`);
+          store.close();
+          return removed ? 0 : 3;
+        }
+        const jobId = typeof flags.job === "string" ? flags.job : "index-check";
+        const target = installGitHook(repoRoot, hookName, `pulse run ${jobId}`);
+        process.stdout.write(`已安装 ${hookName} → ${target}（执行 pulse run ${jobId}）\n`);
+        store.close();
+        return 0;
+      }
+      default:
+        process.stderr.write(`未知命令：${command}\n`);
+        usage();
+        return 2;
+    }
+  } finally {
+    store.close();
+  }
+}
+
+const exitCode = await main(process.argv.slice(2));
+process.exit(exitCode);

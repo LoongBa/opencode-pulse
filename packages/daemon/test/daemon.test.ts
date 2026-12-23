@@ -1,0 +1,357 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { saveJobFile, validateJob } from "@pulse/core";
+import { writeFileSync } from "node:fs";
+import type { PulseJob } from "@pulse/core";
+import { startDaemon } from "../src/server.ts";
+import { buildLaunchdPlist, buildSystemdUnit, buildWindowsCommand } from "../src/install.ts";
+import { tempDir } from "../../core/test/helpers.ts";
+
+const homes: string[] = [];
+
+function tempHome(): string {
+  const dir = tempDir("pulse-daemon-");
+  homes.push(dir);
+  return dir;
+}
+
+function sampleJob(): PulseJob {
+  const result = validateJob({
+    specVersion: 1,
+    id: "daemon-job",
+    name: "daemon-job",
+    trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+    pipeline: [{ id: "run", runner: "builtin", command: "echo daemon", timeoutSec: 5 }],
+    guard: { maxConsecutiveFailures: 3 },
+    delivery: { silentOnNoop: true, channels: ["session_only"] },
+    retention: { history: "30d", artifacts: "7d" },
+  });
+  if (!result.ok || !result.job) throw new Error("sample job invalid");
+  return result.job as PulseJob;
+}
+
+afterAll(() => {
+  for (const dir of homes.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      void 0;
+    }
+  }
+});
+
+describe("v2 daemon 控制面", () => {
+  test("health 公开、业务端点需 token", async () => {
+    const home = tempHome();
+    const job = sampleJob();
+    saveJobFile(join(home, "jobs"), job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "test-token-1234567890", tickMs: 10_000_000, log: () => {} });
+    try {
+      const health = await fetch(`${handle.baseUrl}/health`);
+      expect(health.status).toBe(200);
+      const healthBody = (await health.json()) as { ok: boolean; jobs: number };
+      expect(healthBody.ok).toBe(true);
+      expect(healthBody.jobs).toBe(1);
+
+      const unauthorized = await fetch(`${handle.baseUrl}/jobs`);
+      expect(unauthorized.status).toBe(401);
+
+      const jobs = await fetch(`${handle.baseUrl}/jobs`, { headers: { "x-pulse-token": "test-token-1234567890" } });
+      expect(jobs.status).toBe(200);
+      const jobsBody = (await jobs.json()) as { jobs: Array<{ id: string }> };
+      expect(jobsBody.jobs[0]?.id).toBe("daemon-job");
+
+      const pause = await fetch(`${handle.baseUrl}/jobs/daemon-job/control`, {
+        method: "POST",
+        headers: { "x-pulse-token": "test-token-1234567890", "content-type": "application/json" },
+        body: JSON.stringify({ action: "pause" }),
+      });
+      expect(pause.status).toBe(200);
+      expect(handle.store.getJobRow("daemon-job")?.status).toBe("paused");
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("Bearer 鉴权与 run 触发", async () => {
+    const home = tempHome();
+    const job = sampleJob();
+    saveJobFile(join(home, "jobs"), job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "bearer-token-1234567890", tickMs: 10_000_000, log: () => {} });
+    try {
+      const run = await fetch(`${handle.baseUrl}/jobs/daemon-job/control`, {
+        method: "POST",
+        headers: { authorization: "Bearer bearer-token-1234567890", "content-type": "application/json" },
+        body: JSON.stringify({ action: "run" }),
+      });
+      expect(run.status).toBe(200);
+      const body = (await run.json()) as { ok: boolean; run: { status: string } };
+      expect(body.ok).toBe(true);
+      expect(body.run.status).toBe("succeeded");
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("webhook 入站只允许 event 任务触发", async () => {
+    const home = tempHome();
+    const manual = sampleJob();
+    saveJobFile(join(home, "jobs"), manual);
+    const eventJob = validateJob({
+      specVersion: 1,
+      id: "event-job",
+      name: "event-job",
+      trigger: { kind: "event", event: { type: "webhook", pattern: "ci-failure" }, catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo event", timeoutSec: 5 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    expect(eventJob.ok).toBe(true);
+    if (eventJob.job) saveJobFile(join(home, "jobs"), eventJob.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "event-token-1234567890", tickMs: 10_000_000, log: () => {} });
+    try {
+      const rejected = await fetch(`${handle.baseUrl}/events/daemon-job`, {
+        method: "POST",
+        headers: { "x-pulse-token": "event-token-1234567890" },
+      });
+      expect(rejected.status).toBe(409);
+
+      const accepted = await fetch(`${handle.baseUrl}/events/event-job`, {
+        method: "POST",
+        headers: { "x-pulse-token": "event-token-1234567890" },
+      });
+      expect(accepted.status).toBe(200);
+      expect(handle.store.listRuns("event-job", 5).length).toBe(1);
+      expect(handle.store.listRuns("event-job", 5)[0]?.triggerKind).toBe("event");
+      expect(handle.store.listRuns("daemon-job", 5).length).toBe(0);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("DELETE 会删除 YAML 真相源，避免下一 tick 复活", async () => {
+    const home = tempHome();
+    const job = sampleJob();
+    const file = saveJobFile(join(home, "jobs"), job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "delete-token-1234567890", tickMs: 10_000_000, log: () => {} });
+    try {
+      const response = await fetch(`${handle.baseUrl}/jobs/daemon-job`, {
+        method: "DELETE",
+        headers: { "x-pulse-token": "delete-token-1234567890" },
+      });
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { ok: boolean; deleted: string[] };
+      expect(body.ok).toBe(true);
+      expect(body.deleted[0]).toBe(file);
+      expect(await Bun.file(file).exists()).toBe(false);
+      await handle.tickOnce();
+      expect(handle.store.getJobRow("daemon-job")).toBeNull();
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("dead-man 只通知一次（critical 不入去重但按未 ACK 抑制）", async () => {
+    const home = tempHome();
+    const overdue = validateJob({
+      specVersion: 1,
+      id: "overdue-job",
+      name: "overdue-job",
+      trigger: { kind: "interval", intervalSec: 60, catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo x", timeoutSec: 5 }],
+      guard: { maxConsecutiveFailures: 3, expectRunWithin: "5m" },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    if (overdue.job) saveJobFile(join(home, "jobs"), overdue.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "deadman-token-1234567890", tickMs: 10_000_000, log: () => {} });
+    try {
+      await handle.tickOnce();
+      await handle.tickOnce();
+      const notifications = handle.store.listNotifications(20).filter((item) => item.jobId === "overdue-job");
+      expect(notifications.length).toBe(1);
+      expect(notifications[0]?.severity).toBe("critical");
+      expect(handle.store.pendingAcks(Date.now() + 1000).length).toBe(1);
+    } finally {
+      await handle.stop();
+    }
+  });
+});
+
+describe("v1.2.1 fs 事件接线（J-01/J-02）", () => {
+  test("匹配文件触发一次；不匹配与 .pulse 不触发", async () => {
+    const home = tempHome();
+    const watchRoot = tempHome();
+    const eventJob = validateJob({
+      specVersion: 1,
+      id: "fs-job",
+      name: "fs-job",
+      trigger: {
+        kind: "event",
+        event: { type: "fs", path: watchRoot, pattern: "**/*.txt" },
+        catchUp: false,
+        overlap: "skip",
+      },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo fs", timeoutSec: 5 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    if (eventJob.job) saveJobFile(join(home, "jobs"), eventJob.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "fs-token-1234567890", tickMs: 10_000_000, fsPollMs: 100, log: () => {} });
+    try {
+      await handle.tickOnce();
+      writeFileSync(join(watchRoot, "ignored.md"), "x", "utf8");
+      await Bun.sleep(150);
+      expect(handle.store.listRuns("fs-job", 5).length).toBe(0);
+
+      writeFileSync(join(watchRoot, "note.txt"), "a", "utf8");
+      await Bun.sleep(2600);
+      const runs = handle.store.listRuns("fs-job", 5);
+      expect(runs.length).toBe(1);
+      expect(runs[0]?.triggerKind).toBe("event");
+
+      const pulseDir = join(watchRoot, ".pulse");
+      require("node:fs").mkdirSync(pulseDir, { recursive: true });
+      writeFileSync(join(pulseDir, "tool.txt"), "b", "utf8");
+      await Bun.sleep(2600);
+      expect(handle.store.listRuns("fs-job", 5).length).toBe(1);
+    } finally {
+      await handle.stop();
+    }
+  }, 20000);
+});
+
+describe("v1.2.1 展示脱敏（J-07）", () => {
+  test("/jobs 掩码 webhook 与 headers，POST 拒绝掩码写回", async () => {
+    const home = tempHome();
+    const raw = validateJob({
+      specVersion: 1,
+      id: "mask-job",
+      name: "mask-job",
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [
+        {
+          id: "call",
+          runner: "http",
+          timeoutSec: 10,
+          http: { url: "https://example.com/hook/SECRETPATHTOKEN", headers: { authorization: "Bearer SECRET-VALUE" } },
+        },
+      ],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: {
+        silentOnNoop: true,
+        channels: ["webhook"],
+        webhook: { url: "https://hooks.example.com/services/SECRETWEBHOOK", kind: "generic" },
+      },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    expect(raw.ok).toBe(true);
+    if (raw.job) saveJobFile(join(home, "jobs"), raw.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: "mask-token-1234567890", tickMs: 10_000_000, log: () => {} });
+    try {
+      const response = await fetch(`${handle.baseUrl}/jobs`, { headers: { "x-pulse-token": "mask-token-1234567890" } });
+      const text = await response.text();
+      expect(text).not.toContain("SECRETWEBHOOK");
+      expect(text).not.toContain("SECRET-VALUE");
+      expect(text).toContain("{{PULSE_MASKED}}");
+
+      const storedText = await Bun.file(join(home, "jobs", "mask-job.yaml")).text();
+      expect(storedText).toContain("SECRETWEBHOOK");
+      expect(storedText).toContain("SECRET-VALUE");
+      expect(storedText).not.toContain("{{PULSE_MASKED}}");
+
+      const rejected = await fetch(`${handle.baseUrl}/jobs`, {
+        method: "POST",
+        headers: { "x-pulse-token": "mask-token-1234567890", "content-type": "application/json" },
+        body: JSON.stringify({ id: "x-job", name: "x", delivery: { webhook: { url: "{{PULSE_MASKED}}" } } }),
+      });
+      expect(rejected.status).toBe(400);
+    } finally {
+      await handle.stop();
+    }
+  });
+});
+
+describe("v1.2.2 /runs 出口脱敏（K-05）", () => {
+  test("run.summary 与 steps 文本不含 secret", async () => {
+    const home = tempHome();
+    const token = "redact-token-1234567890";
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      handle.store.insertRun({
+        id: "run-secret",
+        jobId: "job-x",
+        occurrenceId: "occ",
+        idempotencyKey: "k-secret",
+        triggerKind: "manual",
+        attemptNo: 1,
+        startedAt: 1000,
+      });
+      handle.store.insertStep(
+        "run-secret",
+        {
+          stepId: "s1",
+          runner: "shell",
+          status: "failed",
+          exitCode: 1,
+          stdout: "token=ghp_LEAKEDSECRET1234567890",
+          stderr: "Authorization: Bearer ghp_LEAKEDSECRET1234567890",
+          output: "",
+          tokensIn: 0,
+          tokensOut: 0,
+          durationMs: 1,
+          errorMessage: "token=ghp_LEAKEDSECRET1234567890",
+        },
+        0,
+        0,
+      );
+      handle.store.finishRun("run-secret", {
+        status: "failed",
+        failureClass: "gate",
+        finishedAt: 2000,
+        tokensIn: 0,
+        tokensOut: 0,
+        summary: "failed token=ghp_LEAKEDSECRET1234567890",
+      });
+      const response = await fetch(`${handle.baseUrl}/runs/run-secret`, { headers: { "x-pulse-token": token } });
+      const text = await response.text();
+      expect(text).not.toContain("ghp_LEAKEDSECRET1234567890");
+      expect(text).toContain("***");
+    } finally {
+      await handle.stop();
+    }
+  });
+});
+
+describe("v2 OS 保活生成", () => {
+  const spec = {
+    platform: "linux" as NodeJS.Platform,
+    entryPath: "/opt/pulse/packages/daemon/src/main.ts",
+    bunPath: "/usr/local/bin/bun",
+    home: "/home/user/.config/opencode/pulse",
+    logPath: "/home/user/.config/opencode/pulse/pulsed.log",
+  };
+
+  test("launchd plist 含 KeepAlive 与 PULSE_HOME", () => {
+    const plist = buildLaunchdPlist({ ...spec, platform: "darwin" });
+    expect(plist).toContain("<key>KeepAlive</key>");
+    expect(plist).toContain("PULSE_HOME");
+    expect(plist).toContain(spec.entryPath);
+  });
+
+  test("systemd unit 含 Restart=always", () => {
+    const unit = buildSystemdUnit(spec);
+    expect(unit).toContain("Restart=always");
+    expect(unit).toContain("ExecStart=");
+    expect(unit).toContain("WantedBy=default.target");
+  });
+
+  test("Windows 生成 schtasks 命令", () => {
+    const command = buildWindowsCommand({ ...spec, platform: "win32" });
+    expect(command).toContain("schtasks /Create");
+    expect(command).toContain("OpenCodePulse");
+  });
+});

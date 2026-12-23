@@ -1,0 +1,12 @@
+{
+  "name": "@pulse/cli",
+  "version": "1.2.2",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pulse": "src/main.ts"
+  },
+  "dependencies": {
+    "@pulse/core": "workspace:*"
+  }
+}

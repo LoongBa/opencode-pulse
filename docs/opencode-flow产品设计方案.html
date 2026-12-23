@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OpenCode Flow · 产品设计方案</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#161a22; --panel2:#1c222c; --line:#2a323f;
+    --txt:#e6e9ef; --muted:#9aa4b2; --accent:#6ea8fe; --accent2:#7ee0c2;
+    --warn:#f0b552; --danger:#f2777a; --code:#0b0d11;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+    line-height:1.7;font-size:15px}
+  .wrap{max-width:960px;margin:0 auto;padding:0 24px 80px}
+  header{padding:56px 0 32px;border-bottom:1px solid var(--line);margin-bottom:8px}
+  h1{font-size:30px;margin:0 0 10px;letter-spacing:.5px}
+  .sub{color:var(--muted);font-size:15px;max-width:680px}
+  .meta{margin-top:16px;display:flex;gap:10px;flex-wrap:wrap}
+  .tag{font-size:12px;color:var(--muted);background:var(--panel2);
+    border:1px solid var(--line);padding:3px 10px;border-radius:20px}
+  nav{position:sticky;top:0;background:rgba(15,17,21,.92);backdrop-filter:blur(8px);
+    border-bottom:1px solid var(--line);padding:12px 0;margin-bottom:28px;z-index:10}
+  nav .wrap{padding:0 24px;display:flex;gap:6px;flex-wrap:wrap}
+  nav a{font-size:13px;color:var(--muted);text-decoration:none;padding:4px 10px;border-radius:6px}
+  nav a:hover{color:var(--accent);background:var(--panel2)}
+  h2{font-size:22px;margin:44px 0 14px;padding-top:12px;scroll-margin-top:64px;
+    border-left:3px solid var(--accent);padding-left:12px}
+  h3{font-size:17px;margin:26px 0 10px;color:var(--accent2)}
+  p{margin:10px 0}
+  .lead{color:var(--muted)}
+  table{width:100%;border-collapse:collapse;margin:14px 0;font-size:13.5px}
+  th,td{border:1px solid var(--line);padding:9px 11px;text-align:left;vertical-align:top}
+  th{background:var(--panel2);color:var(--txt);font-weight:600}
+  td{background:var(--panel)}
+  tr:nth-child(even) td{background:#13171e}
+  code{background:#232a35;padding:1px 6px;border-radius:4px;font-size:12.5px;
+    font-family:"SF Mono",Consolas,Monaco,monospace;color:var(--accent2)}
+  pre{background:var(--code);border:1px solid var(--line);border-radius:10px;
+    padding:16px;overflow:auto;font-size:12.5px;line-height:1.55}
+  pre code{background:none;padding:0;color:#c8d3e0}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    padding:18px 20px;margin:14px 0}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin:14px 0}
+  .kpi{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
+  .kpi .n{font-size:24px;color:var(--accent);font-weight:700}
+  .kpi .l{font-size:13px;color:var(--muted);margin-top:4px}
+  details{background:var(--panel);border:1px solid var(--line);border-radius:10px;margin:12px 0}
+  summary{cursor:pointer;padding:12px 16px;font-weight:600;color:var(--txt)}
+  summary:hover{color:var(--accent)}
+  details[open] summary{border-bottom:1px solid var(--line)}
+  .inner{padding:6px 16px 16px}
+  .note{border-left:3px solid var(--warn);background:rgba(240,181,82,.08);
+    padding:10px 14px;border-radius:0 8px 8px 0;margin:12px 0;font-size:13.5px}
+  .danger{border-left:3px solid var(--danger);background:rgba(242,119,122,.08)}
+  ul,ol{margin:8px 0;padding-left:22px}
+  li{margin:5px 0}
+  .phase{display:flex;gap:14px;align-items:flex-start;padding:14px 0;border-bottom:1px solid var(--line)}
+  .phase:last-child{border-bottom:none}
+  .phase .badge{flex:0 0 auto;font-size:12px;font-weight:700;color:var(--accent);
+    background:var(--panel2);border:1px solid var(--line);padding:4px 10px;border-radius:20px;min-width:96px;text-align:center}
+  .phase .body{flex:1}
+  .phase .body h4{margin:0 0 4px;font-size:15px}
+  .muted{color:var(--muted)}
+  footer{margin-top:56px;padding-top:20px;border-top:1px solid var(--line);color:var(--muted);font-size:12.5px}
+</style>
+</head>
+<body>
+<nav><div class="wrap">
+  <a href="#bg">背景</a>
+  <a href="#gap">能力缺口</a>
+  <a href="#comp">竞品位图</a>
+  <a href="#goal">设计目标</a>
+  <a href="#arch">功能架构</a>
+  <a href="#model">核心抽象</a>
+  <a href="#data">数据模型</a>
+  <a href="#perm">权限治理</a>
+  <a href="#road">落地路线</a>
+  <a href="#risk">风险</a>
+</div></nav>
+
+<div class="wrap">
+<header>
+  <h1>OpenCode Flow · 产品设计方案</h1>
+  <p class="sub">一个面向 OpenCode v2 的「调度 · 编排 · 投递」三位一体的自用型定时任务插件——弥补原生 <code>/automation</code> 的执行体割裂、调度耦合与可观测缺失，合并 <code>opencode-plugin-loop</code> 的短周期轮询能力，让每一步用什么 runner 由实际需要决定。</p>
+  <div class="meta">
+    <span class="tag">定位：个人自用 / 单机优先</span>
+    <span class="tag">宿主：OpenCode v2.4+</span>
+    <span class="tag">许可：MIT</span>
+    <span class="tag">版本：v0.1 草案</span>
+  </div>
+</header>
+
+<section id="bg">
+  <h2>1. 背景与问题</h2>
+  <p>OpenCode v2.4 起，<code>/automation</code> 已成为内置功能，支持 at / every / cron / MCP event 四种触发，动作可选 prompt、Code Mode 脚本或 shell。周边还衍生出 <code>opencode-plugin-loop</code>（会话内轮询）、<code>opencode2-scheduler</code>（OS 级调度 + 投递）、<code>agent-steward</code>（DAG + 质量门禁）、<code>opencode-cron</code>（DLQ + 指标）等插件。</p>
+  <p>但原生能力与这些插件各补一块、形态混杂，核心矛盾是：<strong>调度权与执行体被焊死</strong>——一条任务只能选一种 action，无法表达「shell 采集 → LLM 判断 → 条件式通知」这类按步骤性质组合的流水线。本方案的目标不是再造一个 cron 包装器，而是提供一个<strong>执行体可声明、调度可切换、结果可投递</strong>的统一层。</p>
+  <div class="note">设计前提：这是一个<strong>自用</strong>插件，优先降低个人运维与折腾成本，而非面向非技术用户做傻瓜化；因此复杂度允许下沉到配置，但默认路径必须极简。</div>
+</section>
+
+<section id="gap">
+  <h2>2. 原生 automations 的能力缺口</h2>
+  <p class="lead">后续每个设计点都必须能对应回下表某行，避免无目标的功能堆砌。</p>
+  <table>
+    <thead><tr><th>维度</th><th>原生现状</th><th>缺口</th></tr></thead>
+    <tbody>
+      <tr><td>执行体</td><td>一条任务只能选 shell / code / prompt 之一</td><td>不能混合编排，shell 产出无法条件式喂给 LLM</td></tr>
+      <tr><td>调度耦合</td><td>挂在 OpenCode server 进程</td><td>server 未起即不跑；无 sleep 补跑（catch-up）</td></tr>
+      <tr><td>会话绑定</td><td>prompt 默认回灌原会话</td><td>会话清空后行为不明，长任务无稳定上下文锚点</td></tr>
+      <tr><td>生命周期</td><td>loop 有 7 天 TTL / automation 无明确过期</td><td>缺「直到条件满足即自毁」语义</td></tr>
+      <tr><td>失败处理</td><td>无重试 / DLQ / 熔断</td><td>模型超时或网络抖动即丢 tick</td></tr>
+      <tr><td>可观测</td><td>仅有 lastOutput</td><td>无历史、无 trace、无跨任务视图</td></tr>
+      <tr><td>通知</td><td>无</td><td>结果只能看面板，无法外推</td></tr>
+      <tr><td>门禁</td><td>无</td><td>跑完即算成功，无法用 <code>npm test</code> 判真实成功</td></tr>
+      <tr><td>权限模型</td><td>shell 审批一次，改 deny 不拦旧任务</td><td>存量任务成治理盲区</td></tr>
+      <tr><td>并发控制</td><td>无</td><td>上轮未完下轮即启，易叠加</td></tr>
+      <tr><td>模板复用</td><td>无</td><td>每次从零描述</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="comp">
+  <h2>3. 竞品能力位图</h2>
+  <p>现有方案各补一部分，无一补全；且形态混杂、重复造轮子。Flow 的定位是吸收其长处、收敛为单一内聚插件。</p>
+  <table>
+    <thead><tr><th>方案</th><th>调度载体</th><th>它补了一块</th><th>不采纳的原因 / 局限</th></tr></thead>
+    <tbody>
+      <tr><td>原生 /automation</td><td>server 进程</td><td>开箱即用、cron+shell、Desktop 面板</td><td>执行体割裂——正是要弥补的对象</td></tr>
+      <tr><td>opencode-plugin-loop</td><td>会话内 ticker</td><td>自适应间隔、短周期轮询</td><td>会话级、关窗即停；将吸收为 schedule 策略而非独立插件</td></tr>
+      <tr><td>opencode2-scheduler</td><td>systemd/launchd</td><td>OS 级调度、sleep 补跑、Telegram 投递</td><td>Windows 未支持；仅取其调度+投递思路</td></tr>
+      <tr><td>agent-steward</td><td>OS 调度器</td><td>DAG、质量门禁、矩阵、历史仪表盘</td><td>绑定 OS 调度调试重、DAG 对单步过重；仅参考编排模型</td></tr>
+      <tr><td>opencode-cron</td><td>自带 daemon</td><td>DLQ、Prometheus、Burst、Web GUI</td><td>来源权威低、供应链风险；<strong>只抄概念不抄代码</strong></td></tr>
+      <tr><td>系统 cron + <code>opencode run</code></td><td>外部 cron/CI</td><td>调度与执行完全解耦、最易审计</td><td>无编排/投递，作兜底对照</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section id="goal">
+  <h2>4. 设计目标与原则</h2>
+  <div class="grid">
+    <div class="kpi"><div class="n">执行体可选</div><div class="l">每步按性质选 runner，不再三选一</div></div>
+    <div class="kpi"><div class="n">调度可切换</div><div class="l">内嵌 / OS 级双模，不绑死 server</div></div>
+    <div class="kpi"><div class="n">结果可投递</div><div class="l">Telegram / Webhook / 会话回灌</div></div>
+    <div class="kpi"><div class="n">默认极简</div><div class="l">单步任务零 DAG 负担</div></div>
+  </div>
+  <ul>
+    <li><strong>兼容优先：</strong>v1 能直接表达原 automation / loop 语法，迁移成本为零，再渐进引入新概念。</li>
+    <li><strong>调度先内嵌后 OS：</strong>开发机常开场景先跑通内嵌，遇「关机漏跑」痛点再加 systemd/launchd 适配器。</li>
+    <li><strong>失败可见可恢复：</strong>步骤级重试 + 任务级熔断 + 幂等键，杜绝静默丢 tick。</li>
+    <li><strong>权限显式可审计：</strong>grants 声明式，改规则即时生效，堵死「审批一次永久生效」盲区。</li>
+  </ul>
+</section>
+
+<section id="arch">
+  <h2>5. 功能架构</h2>
+  <p>从场景反推能力池：定点任务（cron+shell）、短周期轮询（自适应间隔）、事件触发（webhook/fs/MCP）、混合流水线（DAG+条件分支）、质量门禁、长任务补跑、运维治理。模块划分如下：</p>
+  <div class="card">
+<pre><code>opencode-flow/
+├── scheduler/        # cron / at / interval / adaptive / event / webhook / manual
+├── runners/          # shell / llm / code / http / builtin(echo,sleep,assert)
+├── orchestrator/     # DAG 解析、条件分支、步骤传值、超时、重试
+├── memory/           # SQLite：job 定义 + run 历史 + 步骤产物
+├── notify/           # telegram / webhook / desktop / session 回灌
+├── watchers/         # fs / MCP / webhook inbound
+├── governance/       # 权限审计、预算上限、并发锁、DLQ
+└── ui/               # 可选：TUI 列表 + Web 仪表盘</code></pre>
+  </div>
+  <details>
+    <summary>调度层双模设计（点击展开）</summary>
+    <div class="inner">
+      <ul>
+        <li><strong>内嵌模式：</strong>挂 server 进程，适合开发机常开，调试方便、无跨进程开销。</li>
+        <li><strong>OS 级模式：</strong>注册到 systemd/launchd/Task Scheduler，支持 <code>Persistent=true</code> sleep 补跑。</li>
+        <li>两者可选、不互斥；建任务时声明，默认内嵌。</li>
+      </ul>
+      <p class="muted">loop 的自适应节奏吸收为 scheduler 的一种 strategy（<code>adaptive</code>），使 plugin-loop 可被卸载。</p>
+    </div>
+  </details>
+</section>
+
+<section id="model">
+  <h2>6. 核心抽象：一份声明式 job</h2>
+  <p>关键设计：<strong>pipeline 每步独立选 runner，步骤间经 <code>steps.*</code> 传值，支持 <code>when</code> 条件分支</strong>——由此拆解原生「三选一」限制。</p>
+  <div class="card">
+<pre><code><span style="color:#7ee0c2"># ~/.config/opencode/flow/jobs/daily-report.yaml</span>
+name: daily-report
+schedule:
+  cron: "1 12 * * *"
+  timezone: Asia/Shanghai
+  catchUp: true            <span style="color:#7ee0c2"># 错过是否补跑</span>
+  overlap: skip            <span style="color:#7ee0c2"># skip | queue | parallel</span>
+  timeout: 10m
+
+pipeline:
+  - id: collect
+    runner: shell
+    command: ./scripts/collect.sh
+    retry: { max: 2, backoff: exponential }
+
+  - id: analyze
+    runner: llm
+    dependsOn: [collect]
+    prompt: |
+      基于下面的数据判断是否有异常：
+      {{ steps.collect.stdout }}
+    model: default
+    when: "steps.collect.exitCode == 0"
+
+  - id: notify
+    runner: shell
+    dependsOn: [analyze]
+    command: ./scripts/notify.sh "{{ steps.analyze.output }}"
+    when: "steps.analyze.output.contains('异常')"
+
+notify:
+  on: [failure, timeout]
+  channel: telegram
+
+retention:
+  history: 30d
+  onSuccess: cleanup</code></pre>
+  </div>
+
+  <h3>LLM runner 的会话锚点策略</h3>
+  <table>
+    <thead><tr><th>session 值</th><th>语义</th><th>对应现有</th></tr></thead>
+    <tbody>
+      <tr><td><code>new</code></td><td>每次开新会话</td><td>原生 prompt 动作</td></tr>
+      <tr><td><code>inherit</code></td><td>绑到当前会话</td><td>plugin-loop</td></tr>
+      <tr><td><code>named:&lt;name&gt;</code></td><td>持久命名会话，清会话不丢</td><td>Flow 新增</td></tr>
+    </tbody>
+  </table>
+  <div class="note">步骤间数据传递<strong>走文件系统 + SQLite，不塞环境变量</strong>：规避长度限制与转义问题。shell 步骤通过临时文件注入（如 <code>$FLOW_STEPS_COLLECT_STDOUT</code>），LLM 步骤渲染 prompt 时做模板替换。</div>
+</section>
+
+<section id="data">
+  <h2>7. 数据模型（单份 SQLite）</h2>
+  <p>历史、token 消耗、失败率一条 SQL 可查，无需引入 Prometheus，除非确需指标大盘。</p>
+  <div class="card">
+<pre><code><span style="color:#7ee0c2">-- job 定义与调度状态</span>
+jobs(id, name, spec_yaml, enabled, next_due_at, created_at)
+
+<span style="color:#7ee0c2">-- 每次触发一条 run</span>
+runs(id, job_id, trigger_type, started_at, finished_at, status)
+
+<span style="color:#7ee0c2">-- 步骤级产物与开销</span>
+steps(run_id, step_id, runner, status, exit_code,
+      stdout, stderr, tokens, cost)
+
+<span style="color:#7ee0c2">-- 显式授权，改规则即时生效</span>
+grants(job_id, type, pattern, approved_at)</code></pre>
+  </div>
+</section>
+
+<section id="perm">
+  <h2>8. 权限与治理</h2>
+  <p>grants 显式声明，任务创建/修改时若 grants 变更须重新审批，从设计上堵住「改 deny 不拦存量任务」的坑。</p>
+  <div class="card">
+<pre><code>grants:
+  shell:
+    - command: "git *"          <span style="color:#7ee0c2"># glob 匹配</span>
+      cwd: /repo
+    - command: "npm test"
+  network:
+    - host: api.telegram.org</code></pre>
+  </div>
+  <ul>
+    <li><strong>步骤级重试：</strong><code>retry: { max, backoff, onFail: continue | abort }</code></li>
+    <li><strong>任务级熔断：</strong>连续失败 N 次进 DLQ、暂停调度，等人工恢复。</li>
+    <li><strong>幂等键：</strong>每次 run 生成 <code>runId</code>，shell 步骤经 <code>$FLOW_RUN_ID</code> 去重。</li>
+  </ul>
+  <div class="note danger"><strong>供应链约束：</strong>生产/自用机一律锁精确版本号，禁用 <code>^</code> 与 <code>@latest</code>，规避 v2.4 插件每 24h 自动热更带来的破坏性改动风险。</div>
+</section>
+
+<section id="road">
+  <h2>9. 落地路线</h2>
+  <div class="card">
+    <div class="phase">
+      <span class="badge">Phase 1</span>
+      <div class="body"><h4>最小闭环（1–2 天）</h4>
+        <p class="muted">cron 调度 + shell/llm 两 runner + SQLite 历史 + Telegram 通知；兼容原 automation 与 loop 语法。直接覆盖 12:01 场景，可卸载 plugin-loop。</p></div>
+    </div>
+    <div class="phase">
+      <span class="badge">Phase 2</span>
+      <div class="body"><h4>编排能力（3–5 天）</h4>
+        <p class="muted">DAG + 条件分支 + 步骤传值；adaptive schedule；grants 显式化。</p></div>
+    </div>
+    <div class="phase">
+      <span class="badge">Phase 3</span>
+      <div class="body"><h4>事件与运维（按需）</h4>
+        <p class="muted">webhook inbound / fs watch / MCP event；OS 级调度模式；TUI 列表 + 简单仪表盘。</p></div>
+    </div>
+    <div class="phase">
+      <span class="badge">Phase 4</span>
+      <div class="body"><h4>治理（痛点驱动）</h4>
+        <p class="muted">预算上限、熔断、DLQ；多 job 依赖（一 job 完成触发另一 job）。</p></div>
+    </div>
+  </div>
+</section>
+
+<section id="risk">
+  <h2>10. 风险与取舍</h2>
+  <table>
+    <thead><tr><th>风险</th><th>说明</th><th>应对</th></tr></thead>
+    <tbody>
+      <tr><td>调度器双开</td><td>Flow 与原生 automations 抢同一份活</td><td>启用 Flow 前设 <code>"automations": false</code></td></tr>
+      <tr><td>YAML DSL 过度设计</td><td>一上来搞复杂 schema 会卡在解析器</td><td>Phase 1 先做兼容层， DSL 渐进引入</td></tr>
+      <tr><td>OS 调度跨平台坑</td><td>systemd/launchd/Task Scheduler 差异大</td><td>先内嵌跑通，后置 OS 适配器</td></tr>
+      <tr><td>供应链</td><td>自动热更引入破坏性改动</td><td>锁精确版本 + 内部镜像校验</td></tr>
+      <tr><td>复用现成插件的诱惑</td><td>agent-steward 近但绑定重、opencode-cron 权威低</td><td>抄概念不抄代码，内核自研</td></tr>
+    </tbody>
+  </table>
+  <div class="note">与已有 framework 的衔接：Flow 的执行原语（runner、DAG、幂等键、条件分支）可直接映射到既有编排组件，Phase 1 即可复用，无需从零实现调度语义。</div>
+</section>
+
+<footer>
+  OpenCode Flow · 产品设计方案 v0.1 草案 · 面向个人自用的 OpenCode v2 定时编排插件 · 内容基于对原生 automations 及周边插件的能力分析整理而成。
+</footer>
+</div>
+</body>
+</html>

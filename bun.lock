@@ -1,0 +1,66 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "opencode-pulse",
+      "devDependencies": {
+        "bun-types": "1.3.6",
+        "typescript": "5.7.3",
+      },
+    },
+    "packages/adapter-oc": {
+      "name": "@pulse/adapter-oc",
+      "version": "1.0.0",
+      "dependencies": {
+        "@pulse/core": "workspace:*",
+      },
+    },
+    "packages/cli": {
+      "name": "@pulse/cli",
+      "version": "1.0.0",
+      "bin": {
+        "pulse": "src/main.ts",
+      },
+      "dependencies": {
+        "@pulse/core": "workspace:*",
+      },
+    },
+    "packages/core": {
+      "name": "@pulse/core",
+      "version": "1.0.0",
+      "dependencies": {
+        "yaml": "2.6.1",
+      },
+    },
+    "packages/daemon": {
+      "name": "@pulse/daemon",
+      "version": "2.0.0",
+      "bin": {
+        "pulsed": "src/main.ts",
+      },
+      "dependencies": {
+        "@pulse/core": "workspace:*",
+      },
+    },
+  },
+  "packages": {
+    "@pulse/adapter-oc": ["@pulse/adapter-oc@workspace:packages/adapter-oc"],
+
+    "@pulse/cli": ["@pulse/cli@workspace:packages/cli"],
+
+    "@pulse/core": ["@pulse/core@workspace:packages/core"],
+
+    "@pulse/daemon": ["@pulse/daemon@workspace:packages/daemon"],
+
+    "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
+
+    "bun-types": ["bun-types@1.3.6", "", { "dependencies": { "@types/node": "*" } }, "sha512-OlFwHcnNV99r//9v5IIOgQ9Uk37gZqrNMCcqEaExdkVq3Avwqok1bJFmvGMCkCE0FqzdY8VMOZpfpR3lwI+CsQ=="],
+
+    "typescript": ["typescript@5.7.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-84MVSjMEHP+FQRPy3pX9sTVV/INIex71s9TL2Gm5FG/WG1SqXeKyZ0k7/blY/4FdOzI12CBy1vGc4og/eus0fw=="],
+
+    "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
+
+    "yaml": ["yaml@2.6.1", "", { "bin": { "yaml": "bin.mjs" } }, "sha512-7r0XPzioN/Q9kXBro/XPnA6kznR73DHq+GXh5ON7ZozRO6aMjbmiBuKste2wslTFkC5d1dw0GooOCepZXJ2SAg=="],
+  }
+}
