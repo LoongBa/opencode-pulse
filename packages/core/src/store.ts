@@ -779,6 +779,59 @@ export class Store {
     return removed;
   }
 
+  hasAnyActiveRuns(): boolean {
+    const row = this.db
+      .query("SELECT 1 AS hit FROM runs WHERE status IN ('running','queued') LIMIT 1")
+      .get() as { hit: number } | null;
+    return row?.hit === 1;
+  }
+
+  vacuumSafe(): { ok: boolean; error?: string } {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        this.db.exec("VACUUM;");
+        return { ok: true };
+      } catch (error) {
+        const message = (error as Error).message;
+        if (!/busy|locked/i.test(message)) return { ok: false, error: message };
+      }
+    }
+    return { ok: false, error: "vacuum busy after 3 attempts" };
+  }
+
+  hasActiveRuns(jobId: string): boolean {
+    const row = this.db
+      .query("SELECT 1 AS hit FROM runs WHERE job_id = ? AND status IN ('running','queued') LIMIT 1")
+      .get(jobId) as { hit: number } | null;
+    return row?.hit === 1;
+  }
+
+  pruneOrphanRuns(now: number, retentionMs: number): number {
+    const cutoff = now - retentionMs;
+    let removed = 0;
+    this.db.transaction(() => {
+      this.db
+        .query(
+          `DELETE FROM steps WHERE run_id IN (
+             SELECT id FROM runs
+             WHERE started_at < ? AND status NOT IN ('running','queued')
+               AND job_id NOT IN (SELECT id FROM jobs)
+           )`,
+        )
+        .run(cutoff);
+      const result = this.db
+        .query(
+          `DELETE FROM runs
+           WHERE started_at < ? AND status NOT IN ('running','queued')
+             AND job_id NOT IN (SELECT id FROM jobs)`,
+        )
+        .run(cutoff);
+      removed = Number(result.changes ?? 0);
+    })();
+    return removed;
+  }
+
   pruneOrphanNotifications(now: number, retentionMs: number): number {
     const cutoff = now - retentionMs;
     const result = this.db

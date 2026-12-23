@@ -13,6 +13,7 @@ import {
   jobToYaml,
   maskSpecForDisplay,
   startFsPoller,
+  pruneMissingJobs,
   DigestAggregator,
   redactDeep,
   applyEscalation,
@@ -201,6 +202,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   const loadJobs = (): PulseJob[] => loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]).jobs;
   const syncJobs = (jobs: PulseJob[]): void => {
     for (const job of jobs) store.upsertJob(job, jobToYaml(job), computeNextDue(job, now()), now());
+    pruneMissingJobs(store, [join(workdir(), ".pulse", "jobs"), jobsDir], log);
   };
   const initialJobs = loadJobs();
   syncJobs(initialJobs);
@@ -337,7 +339,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "1.3.1",
+          version: "1.4.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,

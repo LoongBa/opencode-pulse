@@ -22,6 +22,7 @@ import {
   createGovernedNotifier,
   installGitHook,
   createJobFromTemplate,
+  pruneMissingJobs,
   listTemplates,
   exportJobs,
   importJobs,
@@ -49,6 +50,11 @@ function log(level: string, event: string, fields?: Record<string, unknown>): vo
 
 function loadJobs(): { jobs: PulseJob[]; errors: Array<{ path: string; errors: string[] }> } {
   return loadJobsFromDirs([REPO_JOBS_DIR, JOBS_DIR]);
+}
+
+function loadJobsReconciled(store: Store): { jobs: PulseJob[]; errors: Array<{ path: string; errors: string[] }> } {
+  pruneMissingJobs(store, [REPO_JOBS_DIR, JOBS_DIR], log);
+  return loadJobs();
 }
 
 function sync(jobs: PulseJob[], store: Store, now: number): void {
@@ -136,6 +142,7 @@ function usage(): void {
       "  export --out <dir> [--raw]         导出任务（默认脱敏，不可回灌）",
       "  import <dir>                        导入任务（同名跳过）",
       "  notifications [unacked] [--limit N] [--ack <id>]  通知列表 / ACK",
+      "  maintenance [--vacuum] [--days 30]  清理过期 runs/通知，可选 VACUUM",
       "  run <job-id> [--dry]                立即执行（--dry 不执行副作用）",
       "  logs <job-id> [limit]               运行历史与步骤",
       "  usage [--by job|day] [--days 7] [--tz <zone>] [--json]  用量报表（tokens，不是成本）",
@@ -172,7 +179,7 @@ function parseFlags(argv: string[]): { positional: string[]; flags: Record<strin
 }
 
 async function cmdList(store: Store, now: number): Promise<number> {
-  const { jobs, errors } = loadJobs();
+  const { jobs, errors } = loadJobsReconciled(store);
   for (const error of errors) process.stderr.write(`job 加载失败 ${error.path}: ${error.errors.join("; ")}\n`);
   sync(jobs, store, now);
   printJobTable(jobs, store, now);
@@ -180,7 +187,7 @@ async function cmdList(store: Store, now: number): Promise<number> {
 }
 
 async function cmdStatus(store: Store, now: number): Promise<number> {
-  const { jobs } = loadJobs();
+  const { jobs } = loadJobsReconciled(store);
   sync(jobs, store, now);
   const rows = store.listJobRows();
   const counts = new Map<string, number>();
@@ -294,6 +301,52 @@ async function cmdExplain(expr: string, zone?: string): Promise<number> {
   } catch (error) {
     process.stderr.write(`无法解析：${(error as Error).message}\n`);
     return 2;
+  }
+}
+
+async function cmdMaintenance(rest: string[], store: Store, now: number): Promise<number> {
+  const { flags } = parseFlags(rest);
+  const days = typeof flags.days === "string" ? Number(flags.days) : 30;
+  const vacuum = flags.vacuum === true;
+  const holder = `maintenance-${process.pid}-${now}`;
+  if (!store.acquireLease("maintenance", holder, 900, now)) {
+    process.stderr.write("维护锁被占用（可能有 daemon 正在运行维护），稍后重试\n");
+    return 3;
+  }
+  try {
+    const sizeOf = (): number => [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`].reduce((sum, path) => sum + fileSize(path), 0);
+    const before = sizeOf();
+    const { jobs } = loadJobs();
+    let runs = 0;
+    let notifications = 0;
+    for (const job of jobs) {
+      const retentionMs = Number(job.retention.history.replace(/[^0-9]/g, "")) * 86_400_000;
+      runs += store.prune(now, retentionMs, job.id);
+      notifications += store.pruneNotifications(now, retentionMs, job.id);
+    }
+    const orphanMs = (Number.isFinite(days) && days > 0 ? days : 30) * 86_400_000;
+    runs += store.pruneOrphanRuns(now, orphanMs);
+    notifications += store.pruneOrphanNotifications(now, orphanMs);
+    let vacuumed = "未执行";
+    if (vacuum) {
+      if (store.hasAnyActiveRuns()) {
+        process.stderr.write("仍有运行中的任务，拒绝 VACUUM（请先停止 daemon 或等待完成）\n");
+        return 3;
+      }
+      const result = store.vacuumSafe();
+      if (!result.ok) {
+        process.stderr.write(`VACUUM 失败：${result.error}\n`);
+        return 1;
+      }
+      vacuumed = "完成";
+    }
+    const after = sizeOf();
+    process.stdout.write(
+      `清理 runs=${runs} notifications=${notifications}；体积 ${(before / 1024 / 1024).toFixed(2)}MB → ${(after / 1024 / 1024).toFixed(2)}MB；VACUUM：${vacuumed}\n`,
+    );
+    return 0;
+  } finally {
+    store.releaseLease("maintenance", holder);
   }
 }
 
@@ -576,6 +629,26 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
   }
   if (db) {
     try {
+      const scoped = [REPO_JOBS_DIR, JOBS_DIR];
+      const zombieRows = db.query("SELECT id, source_path FROM jobs").all() as Array<{ id: string; source_path: string | null }>;
+      const inScope = (path: string): boolean => {
+        const normalized = path.replace(/\\/g, "/");
+        return scoped.some((dir) => normalized.startsWith(`${dir.replace(/\\/g, "/").replace(/\/$/, "")}/`));
+      };
+      const zombies = zombieRows.filter(
+        (row) => row.source_path !== null && inScope(row.source_path) && !existsSync(row.source_path),
+      );
+      const unowned = zombieRows.filter((row) => row.source_path === null).length;
+      if (zombies.length > 0) {
+        process.stdout.write(`  [WARN] DB 中存在 ${zombies.length} 条本 scope 已删除 YAML 的任务（pulse list/status 会自动对账清理）：${zombies.map((row) => row.id).join(", ")}\n`);
+      }
+      if (unowned > 0) {
+        process.stdout.write(`  [INFO] ${unowned} 条任务无法归属来源文件（source_path 为空），不自动判定僵尸\n`);
+      }
+      const warnMb = Number(process.env.PULSE_DB_WARN_MB ?? "256");
+      if (Number.isFinite(warnMb) && warnMb > 0 && dbSize > warnMb * 1024 * 1024) {
+        process.stdout.write(`  [WARN] 数据库超过 ${warnMb}MB，建议执行 pulse maintenance --vacuum（需先停止 daemon）\n`);
+      }
       const heartbeat = db.query("SELECT value FROM kv_state WHERE key = 'heartbeat_at'").get() as
         | { value: string }
         | null;
@@ -762,6 +835,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdNew(rest, store, now);
       case "notifications":
         return await cmdNotifications(rest, store);
+      case "maintenance":
+        return await cmdMaintenance(rest, store, now);
       case "export":
         return await cmdExport(rest);
       case "import":
