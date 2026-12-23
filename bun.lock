@@ -11,14 +11,14 @@
     },
     "packages/adapter-oc": {
       "name": "@pulse/adapter-oc",
-      "version": "1.0.0",
+      "version": "1.4.0",
       "dependencies": {
         "@pulse/core": "workspace:*",
       },
     },
     "packages/cli": {
       "name": "@pulse/cli",
-      "version": "1.0.0",
+      "version": "1.4.0",
       "bin": {
         "pulse": "src/main.ts",
       },
@@ -28,16 +28,33 @@
     },
     "packages/core": {
       "name": "@pulse/core",
-      "version": "1.0.0",
+      "version": "1.4.0",
       "dependencies": {
         "yaml": "2.6.1",
       },
     },
     "packages/daemon": {
       "name": "@pulse/daemon",
-      "version": "2.0.0",
+      "version": "1.4.0",
       "bin": {
         "pulsed": "src/main.ts",
+      },
+      "dependencies": {
+        "@pulse/core": "workspace:*",
+      },
+    },
+    "packages/drivers": {
+      "name": "@pulse/drivers",
+      "version": "2.0.0-rc.1",
+      "dependencies": {
+        "@pulse/core": "workspace:*",
+      },
+    },
+    "packages/mcp-server": {
+      "name": "@pulse/mcp-server",
+      "version": "2.0.0-rc.1",
+      "bin": {
+        "pulse-mcp": "src/main.ts",
       },
       "dependencies": {
         "@pulse/core": "workspace:*",
@@ -52,6 +69,10 @@
     "@pulse/core": ["@pulse/core@workspace:packages/core"],
 
     "@pulse/daemon": ["@pulse/daemon@workspace:packages/daemon"],
+
+    "@pulse/drivers": ["@pulse/drivers@workspace:packages/drivers"],
+
+    "@pulse/mcp-server": ["@pulse/mcp-server@workspace:packages/mcp-server"],
 
     "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
 

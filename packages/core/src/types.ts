@@ -246,6 +246,9 @@ export interface LlmRequest {
   session?: SessionMode;
   sessionId?: string;
   allowedTools?: string[];
+  cwd?: string;
+  timeoutSec?: number;
+  env?: Record<string, string>;
   signal: AbortSignal;
 }
 

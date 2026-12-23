@@ -1,5 +1,6 @@
 import { existsSync, statSync } from "node:fs";
 import { Database } from "bun:sqlite";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -143,6 +144,7 @@ function usage(): void {
       "  import <dir>                        导入任务（同名跳过）",
       "  notifications [unacked] [--limit N] [--ack <id>]  通知列表 / ACK",
       "  maintenance [--vacuum] [--days 30]  清理过期 runs/通知，可选 VACUUM",
+      "  mcp                                 以 stdio 运行 MCP 服务（需 daemon 已启动）",
       "  run <job-id> [--dry]                立即执行（--dry 不执行副作用）",
       "  logs <job-id> [limit]               运行历史与步骤",
       "  usage [--by job|day] [--days 7] [--tz <zone>] [--json]  用量报表（tokens，不是成本）",
@@ -837,6 +839,19 @@ async function main(argv: string[]): Promise<number> {
         return await cmdNotifications(rest, store);
       case "maintenance":
         return await cmdMaintenance(rest, store, now);
+      case "mcp": {
+        const entry = fileURLToPath(new URL("../../mcp-server/src/main.ts", import.meta.url));
+        const proc = Bun.spawn({
+          cmd: [process.execPath, entry],
+          env: { ...process.env, PULSE_HOME: HOME },
+          stdin: "inherit",
+          stdout: "inherit",
+          stderr: "inherit",
+        });
+        const code = await proc.exited;
+        store.close();
+        return code ?? 1;
+      }
       case "export":
         return await cmdExport(rest);
       case "import":

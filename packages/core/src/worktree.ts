@@ -21,16 +21,90 @@ export function resolveRepoRoot(workdir: string): string | null {
   return result.ok ? result.stdout : null;
 }
 
-export function createWorktree(workdir: string, jobId: string, now: number): WorktreeInfo {
+export function createWorktree(workdir: string, jobId: string, now: number, stampOverride?: string): WorktreeInfo {
   const repoRoot = resolveRepoRoot(workdir);
   if (!repoRoot) throw new Error("当前目录不是 git 仓库，无法创建 worktree");
-  const stamp = new Date(now).toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
+  const stamp = stampOverride ?? new Date(now).toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
   const branch = `pulse/${jobId}-${stamp}`;
   const path = join(repoRoot, ".pulse", "worktrees", `${jobId}-${stamp}`);
   mkdirSync(join(repoRoot, ".pulse", "worktrees"), { recursive: true });
-  const added = runGit(repoRoot, ["worktree", "add", "-b", branch, path, "HEAD"]);
+  if (existsSync(path)) return { repoRoot, path, branch };
+  const exists = runGit(repoRoot, ["rev-parse", "--verify", `refs/heads/${branch}`]);
+  const added = exists.ok
+    ? runGit(repoRoot, ["worktree", "add", path, branch])
+    : runGit(repoRoot, ["worktree", "add", "-b", branch, path, "HEAD"]);
   if (!added.ok) throw new Error(`创建 worktree 失败：${added.stderr || added.stdout}`);
   return { repoRoot, path, branch };
+}
+
+export interface WorktreeExecResult {
+  ok: boolean;
+  stdout: string;
+  stderr: string;
+}
+
+export type WorktreeExec = (argv: string[], cwd: string) => WorktreeExecResult;
+
+const defaultWorktreeExec: WorktreeExec = (argv, cwd) => {
+  const proc = Bun.spawnSync({ cmd: argv, cwd, stdout: "pipe", stderr: "pipe" });
+  return { ok: proc.exitCode === 0, stdout: proc.stdout.toString().trim(), stderr: proc.stderr.toString().trim() };
+};
+
+export interface FinalizeResult {
+  action: "keep" | "discard" | "pr" | "merge";
+  branch: string;
+  path: string;
+  prUrl?: string;
+  note?: string;
+}
+
+export function finalizeWorktree(
+  info: WorktreeInfo,
+  action: "keep" | "discard" | "pr" | "merge",
+  options: { message: string; exec?: WorktreeExec; warn?: (message: string, detail?: Record<string, unknown>) => void },
+): FinalizeResult {
+  const exec = options.exec ?? defaultWorktreeExec;
+  if (action === "discard") {
+    if (options.exec) {
+      exec(["git", "worktree", "remove", "--force", info.path], info.repoRoot);
+      exec(["git", "branch", "-D", info.branch], info.repoRoot);
+    } else {
+      removeWorktree(info, true);
+    }
+    return { action, branch: info.branch, path: info.path };
+  }
+  if (action === "keep") {
+    return { action, branch: info.branch, path: info.path };
+  }
+  const status = exec(["git", "status", "--porcelain"], info.path);
+  if (!status.ok) throw new Error(`git status 失败：${status.stderr}`);
+  if (status.stdout !== "") {
+    const add = exec(["git", "add", "-A"], info.path);
+    if (!add.ok) throw new Error(`git add 失败：${add.stderr}`);
+    const commit = exec(["git", "commit", "-m", options.message], info.path);
+    if (!commit.ok) throw new Error(`git commit 失败：${commit.stderr}`);
+  }
+  const push = exec(["git", "push", "-u", "origin", info.branch], info.path);
+  if (!push.ok) throw new Error(`git push 失败：${push.stderr}`);
+  const listing = exec(["gh", "pr", "list", "--head", info.branch, "--json", "number,state"], info.path);
+  if (!listing.ok) throw new Error(`gh pr list 失败（是否缺少 gh？）：${listing.stderr}`);
+  let prUrl: string | undefined;
+  const existing = JSON.parse(listing.stdout || "[]") as Array<{ number: number; state: string }>;
+  if (existing.length === 0) {
+    const created = exec(["gh", "pr", "create", "--fill", "--head", info.branch], info.path);
+    if (!created.ok) throw new Error(`gh pr create 失败：${created.stderr}`);
+    const match = /https:\/\/\S+\/pull\/\d+/.exec(created.stdout);
+    prUrl = match ? match[0] : undefined;
+  } else {
+    prUrl = `existing-pr#${existing[0]?.number ?? ""}`;
+  }
+  if (action === "merge") {
+    const merged = exec(["gh", "pr", "merge", info.branch, "--squash", "--delete-branch"], info.path);
+    if (!merged.ok && !/already merged|no pull requests/i.test(merged.stderr + merged.stdout)) {
+      throw new Error(`gh pr merge 失败：${merged.stderr}`);
+    }
+  }
+  return { action, branch: info.branch, path: info.path, prUrl };
 }
 
 export function removeWorktree(info: WorktreeInfo, deleteBranch: boolean): void {

@@ -339,7 +339,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "1.4.0",
+          version: "2.0.0-rc.1",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -451,6 +451,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         if (!run) return json({ ok: false, error: "run not found" }, 404);
         return json({ ok: true, run: redactDeep(run, secrets), steps: redactDeep(store.listSteps(id), secrets) });
       }
+      const retryMatch = /^\/runs\/([^/]+)\/retry$/.exec(pathname);
+      if (retryMatch && req.method === "POST") {
+        const runId = decodeURIComponent(retryMatch[1] ?? "");
+        const run = store.getRun(runId);
+        if (!run) return json({ ok: false, error: "run not found" }, 404);
+        const job = loadJobs().find((item) => item.id === run.jobId);
+        if (!job) return json({ ok: false, error: "job not found" }, 404);
+        const body = (await req.json().catch(() => ({}))) as { from?: string; rerun?: boolean };
+        const outcome = await executeJob(job, deps, {
+          scheduledAt: run.startedAt,
+          attemptNo: run.attemptNo + 1,
+          parentRunId: run.id,
+          resumeFromStep: body.rerun === true ? undefined : (body.from ?? run.resumeFromStep ?? undefined),
+          triggerKind: run.triggerKind,
+        });
+        return json({ ok: true, run: redactDeep(outcome, secrets) });
+      }
       if (pathname === "/usage" && req.method === "GET") {
         const by = url.searchParams.get("by") ?? "job";
         const days = Number(url.searchParams.get("days") ?? "7");
@@ -474,8 +491,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         if (job.trigger.kind !== "event") {
           return json({ ok: false, error: "该任务不是 event 触发类型，拒绝外部事件驱动" }, 409);
         }
+        const eventType = job.trigger.event?.type ?? "webhook";
+        const rawSource = req.headers.get("x-pulse-event-source");
+        const source = rawSource ?? eventType;
+        if (eventType === "mcp" && rawSource !== "mcp") {
+          return json({ ok: false, error: "该任务为 mcp 事件源，必须显式携带 x-pulse-event-source: mcp" }, 409);
+        }
+        if (eventType !== "mcp" && rawSource === "mcp") {
+          return json({ ok: false, error: `该任务为 ${eventType} 事件源，不接受 mcp 触发` }, 409);
+        }
         const outcome = await executeJob(job, deps, { triggerKind: "event" });
-        return json({ ok: true, run: redactDeep(outcome, secrets) });
+        return json({ ok: true, source, run: redactDeep(outcome, secrets) });
       }
       if (pathname === "/doctor" && req.method === "GET") {
         const loaded = loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]);

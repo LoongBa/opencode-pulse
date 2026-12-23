@@ -10,7 +10,7 @@ import { runPreGate, type PreGateResult } from "./pregate.ts";
 import { redactKnown } from "./redact.ts";
 import { buildScope, maintenanceWindowActive, readGitInfo } from "./scope.ts";
 import { computeNextDue } from "./spec.ts";
-import { createWorktree, removeWorktree, writeKeepNoteJson, type WorktreeInfo } from "./worktree.ts";
+import { createWorktree, finalizeWorktree, writeKeepNoteJson, type WorktreeInfo } from "./worktree.ts";
 import type { Store } from "./store.ts";
 import type {
   FailureClass,
@@ -151,7 +151,8 @@ export async function executeJob(
   let worktreeError: string | undefined;
   if (job.workspace === "worktree" && !dryRun) {
     try {
-      worktree = createWorktree(workdir, `${job.id}-${runKey}`, now);
+      const stable = sha256Hex(`${job.id}:${scheduledAt}`).slice(0, 8);
+      worktree = createWorktree(workdir, `${job.id}-${stable}-${slot}`, now);
     } catch (error) {
       worktreeError = (error as Error).message;
       deps.log("error", "run.worktree_create_failed", { jobId: job.id, error: worktreeError });
@@ -552,19 +553,38 @@ export async function executeJob(
 
     if (worktree) {
       const passed = outcome.status === "succeeded" || outcome.status === "noop";
-      if (passed && job.guard.onPass === "discard") {
-        removeWorktree(worktree, true);
-        deps.log("info", "worktree.discarded", { jobId: job.id, path: worktree.path });
-      } else {
-        const note = writeKeepNoteJson(repoRoot, {
-          name: `${job.id}-${runKey}`,
-          path: worktree.path,
-          branch: worktree.branch,
-          createdAt: deps.now(),
-          runId: outcome.runId,
-          status: outcome.status,
+      const action = job.guard.onPass ?? (passed ? "keep" : "keep");
+      const effective = passed ? action : "keep";
+      try {
+        const finalized = finalizeWorktree(worktree, effective, {
+          message: `pulse: ${job.id} run ${outcome.runId}`,
+          warn: (message, detail) => deps.log("warn", "worktree.finalize_warn", { jobId: job.id, message, ...detail }),
         });
-        deps.log("info", "worktree.kept", { jobId: job.id, path: worktree.path, note });
+        if (finalized.action === "discard") {
+          deps.log("info", "worktree.discarded", { jobId: job.id, path: worktree.path });
+        } else {
+          const note = writeKeepNoteJson(repoRoot, {
+            name: `${job.id}-${sha256Hex(`${job.id}:${scheduledAt}`).slice(0, 8)}-${slot}`,
+            path: worktree.path,
+            branch: worktree.branch,
+            createdAt: deps.now(),
+            runId: outcome.runId,
+            status: outcome.status,
+          });
+          deps.log("info", "worktree.finalized", {
+            jobId: job.id,
+            action: finalized.action,
+            path: worktree.path,
+            prUrl: finalized.prUrl,
+            note,
+          });
+        }
+      } catch (error) {
+        const reason = redactKnown(`worktree_finalize_failed: ${(error as Error).message}`, secrets);
+        deps.log("error", "worktree.finalize_failed", { jobId: job.id, error: reason });
+        if (!dryRun) deps.store.updateRunFailure(outcome.runId, "config", reason, deps.now());
+        await notifyOutcome({ ...outcome, status: "failed", failureClass: "config", skippedReason: reason });
+        return { ...outcome, status: "failed", failureClass: "config", skippedReason: reason };
       }
     }
     await notifyOutcome(outcome);

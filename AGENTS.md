@@ -95,8 +95,8 @@
 | B-守护与运维 | `packages/daemon` | 常驻服务、控制面 API、心跳、只读仪表盘（v2.0） |
 | C-CLI | `packages/cli` | `pulse list/add/run/logs/status/doctor/explain/retry` |
 | D-OC 适配 | `packages/adapter-oc` | 斜杠命令 `/loop` `/pulse`、Agent 工具、会话上下文捕获（薄壳） |
-| E-驱动 | `packages/drivers` | `opencode` / `dsh` / `shell` / `generic-cli`（v3.0） |
-| F-MCP | `packages/mcp-server` | v4.0 |
+| E-驱动 | `packages/drivers` | `opencode` / `dsh` / `generic-cli` Driver + 能力降级（V2 起） |
+| F-MCP | `packages/mcp-server` | 换行 JSON-RPC stdio，5 工具（V2 起） |
 
 ## 9. ADR 规则
 

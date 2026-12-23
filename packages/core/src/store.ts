@@ -371,6 +371,15 @@ export class Store {
     return { run: toRunRecord(row), duplicated: false };
   }
 
+  updateRunFailure(runId: string, failureClass: string, reason: string, now: number): void {
+    this.db
+      .query(
+        `UPDATE runs SET status = 'failed', failure_class = ?, skipped_reason = ?, finished_at = ?,
+           summary = COALESCE(summary, ?) WHERE id = ?`,
+      )
+      .run(failureClass, reason, now, reason, runId);
+  }
+
   finishRun(
     id: string,
     patch: {

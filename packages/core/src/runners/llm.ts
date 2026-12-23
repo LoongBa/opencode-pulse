@@ -66,6 +66,9 @@ export const llmRunner: Runner = {
         session: step.session,
         sessionId: step.sessionId,
         allowedTools: step.allowedTools,
+        cwd: ctx.workdir,
+        timeoutSec: step.timeoutSec,
+        env: ctx.env,
         signal: deadline.signal,
       });
       const safeOutput = redactKnown(response.output, ctx.secrets);

@@ -4,6 +4,7 @@ import {
   Store,
   builtinRunner,
   computeNextDue,
+  createPulseTools,
   createGovernedNotifier,
   describeCron,
   executeJob,
@@ -17,7 +18,7 @@ import {
   shellRunner,
   validateJob,
 } from "@pulse/core";
-import type { EngineDeps, LlmBridge, LogFn, PulseJob, RunnerKind } from "@pulse/core";
+import type { EngineDeps, LlmBridge, LogFn, PulseJob, PulseToolService, RunnerKind } from "@pulse/core";
 import { parseLoopInvocation } from "./loop-parse.ts";
 import type { OcCommandContext, OcPluginApi } from "./loop-parse.ts";
 export type { OcCommandContext, OcCommandDefinition, OcPluginApi, OcToolDefinition } from "./loop-parse.ts";
@@ -285,28 +286,9 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
     },
   });
 
-  api.tool({
-    name: "pulse_create",
-    description: "创建定时/循环任务。interval 任务必须提供 verifyCommand 或明确说明不需要门禁；优先建议便宜模型与 preGate。",
-    inputSchema: {
-      type: "object",
-      required: ["id", "prompt"],
-      properties: {
-        id: { type: "string" },
-        name: { type: "string" },
-        kind: { type: "string", enum: ["cron", "at", "interval", "adaptive", "manual"] },
-        cron: { type: "string" },
-        intervalSec: { type: "number" },
-        prompt: { type: "string" },
-        verifyCommand: { type: "string" },
-        model: { type: "string" },
-        maxIterations: { type: "number" },
-        preGateCommand: { type: "string" },
-        preGateTriggerOn: { type: "string", enum: ["non_zero", "zero", "output_changed"] },
-        sessionId: { type: "string" },
-      },
-    },
-    handler: async (input) => {
+  const toolService: PulseToolService = {
+    listJobs: () => summarizeJobs(runtime),
+    createJob: (input) => {
       const id = String(input.id ?? "");
       const prompt = String(input.prompt ?? "");
       const kind = String(input.kind ?? "interval");
@@ -335,11 +317,15 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
         specVersion: 1,
         id,
         name: input.name ? String(input.name) : id,
+        workspace: input.workspace ?? "repo",
         enabled: true,
         trigger: {
           kind,
           cron: input.cron,
           intervalSec: input.intervalSec,
+          event: input.eventType
+            ? { type: input.eventType, pattern: input.eventPattern, path: input.eventPath }
+            : undefined,
           catchUp: false,
           overlap: "skip",
         },
@@ -348,7 +334,11 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
           : undefined,
         pipeline,
         guard: { maxIterations: input.maxIterations ?? 8, maxConsecutiveFailures: 3, maxRunRetries: 0 },
-        delivery: { silentOnNoop: true, channels: ["session_only"] },
+        delivery: {
+          silentOnNoop: true,
+          channels: ["session_only"],
+          digestEveryMin: input.digestEveryMin === undefined ? undefined : Number(input.digestEveryMin),
+        },
         grants: {},
         retention: { history: "30d", artifacts: "7d" },
       };
@@ -357,32 +347,8 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
       runtime.saveJob(result.job);
       return { ok: true, id: result.job.id, nextDueAt: computeNextDue(result.job, Date.now()) };
     },
-  });
-
-  api.tool({
-    name: "pulse_list",
-    description: "列出任务与健康状态（含 tripped / dormant 提示）。",
-    inputSchema: { type: "object", properties: {} },
-    handler: async () => summarizeJobs(runtime),
-  });
-
-  api.tool({
-    name: "pulse_control",
-    description: "pause / resume / run / stop / dry-run / retry。",
-    inputSchema: {
-      type: "object",
-      required: ["action"],
-      properties: {
-        action: { type: "string", enum: ["pause", "resume", "run", "stop", "dry-run", "retry"] },
-        id: { type: "string" },
-        runId: { type: "string" },
-        from: { type: "string" },
-        rerun: { type: "boolean" },
-      },
-    },
-    handler: async (input) => {
-      const action = String(input.action ?? "");
-      if (action === "retry") {
+    control: async (input) => {
+      if (input.action === "retry") {
         const runId = String(input.runId ?? "");
         const run = runtime.store.getRun(runId);
         if (!run) return { ok: false, error: `找不到运行记录 ${runId}` };
@@ -396,41 +362,39 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
         })) as { runId: string; status: string };
         return { ok: true, runId: outcome.runId, status: outcome.status };
       }
+      if (input.action === "trigger-event") {
+        const jobId = String(input.jobId ?? input.id ?? "");
+        const job = findJob(runtime, jobId);
+        if (job.trigger.kind !== "event") return { ok: false, error: "该任务不是 event 触发类型" };
+        const outcome = (await executeJob(job, runtime.deps, { triggerKind: "event" })) as {
+          runId: string;
+          status: string;
+        };
+        return { ok: true, runId: outcome.runId, status: outcome.status };
+      }
       const id = String(input.id ?? "");
       if (!id) return { ok: false, error: "缺少 id" };
-      if (action === "pause" || action === "stop") {
+      if (input.action === "pause" || input.action === "stop") {
         setStatus(runtime, id, "paused");
         return { ok: true };
       }
-      if (action === "resume") {
+      if (input.action === "resume") {
         setStatus(runtime, id, "active");
         return { ok: true };
       }
-      if (action === "run" || action === "dry-run") {
+      if (input.action === "run" || input.action === "dry-run") {
         const job = findJob(runtime, id);
-        const outcome = (await runtime.execute(job, { dryRun: action === "dry-run" })) as {
+        const outcome = (await runtime.execute(job, { dryRun: input.action === "dry-run" })) as {
           runId: string;
           status: string;
           steps: Array<{ stepId: string; status: string }>;
         };
         return { ok: true, runId: outcome.runId, status: outcome.status, steps: outcome.steps };
       }
-      return { ok: false, error: `未知动作：${action}` };
+      return { ok: false, error: `未知动作：${input.action}` };
     },
-  });
-
-  api.tool({
-    name: "pulse_logs",
-    description: "读取任务执行历史与报错摘要。",
-    inputSchema: {
-      type: "object",
-      required: ["id"],
-      properties: { id: { type: "string" }, limit: { type: "number" } },
-    },
-    handler: async (input) => {
-      const id = String(input.id ?? "");
-      const limit = Number(input.limit ?? 10);
-      const runs = runtime.store.listRuns(id, Number.isFinite(limit) ? limit : 10);
+    logs: (id, limit) => {
+      const runs = runtime.store.listRuns(id, limit);
       return runs.map((run) => ({
         runId: run.id,
         status: run.status,
@@ -446,13 +410,7 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
         })),
       }));
     },
-  });
-
-  api.tool({
-    name: "pulse_doctor",
-    description: "自检：心跳、任务可解析性、tripped、依赖二进制。",
-    inputSchema: { type: "object", properties: {} },
-    handler: async () => {
+    doctor: () => {
       const loaded = loadJobsFromDirs([runtime.repoJobsDir(), runtime.jobsDir]);
       const rows = summarizeJobs(runtime);
       return {
@@ -462,5 +420,7 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
         tripped: rows.filter((row) => row.status === "tripped").map((row) => row.id),
       };
     },
-  });
+  };
+
+  for (const tool of createPulseTools(toolService)) api.tool(tool);
 }

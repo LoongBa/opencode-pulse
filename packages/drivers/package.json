@@ -1,0 +1,10 @@
+{
+  "name": "@pulse/drivers",
+  "version": "2.0.0-rc.1",
+  "private": true,
+  "type": "module",
+  "main": "src/index.ts",
+  "dependencies": {
+    "@pulse/core": "workspace:*"
+  }
+}

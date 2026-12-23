@@ -281,7 +281,7 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     if (!type || !["fs", "hook", "webhook", "mcp"].includes(type)) {
       errors.push(`trigger.event.type 必填且必须是 fs / hook / webhook / mcp（mode=event）`);
     }
-    if (type === "mcp") errors.push("trigger.event.type=mcp 依赖宿主 MCP 事件契约，当前不可用（依赖阻塞）");
+
   }
   if (kind === "interval" || kind === "adaptive") {
     intervalSec = asNumber(triggerRaw?.intervalSec);
@@ -461,8 +461,11 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   const hasGateStep = pipeline.some((step) => step.gate);
   const stopOnPass = asBoolean(guardRaw.stopOnPass) ?? true;
   const onPassRaw = asString(guardRaw.onPass);
-  if (onPassRaw && onPassRaw !== "keep" && onPassRaw !== "discard") {
-    errors.push(`guard.onPass="${onPassRaw}" 尚未实现（v2.2：merge/pr 需 gh 与外部授权）`);
+  if (onPassRaw && !["keep", "discard", "pr", "merge"].includes(onPassRaw)) {
+    errors.push(`guard.onPass 非法："${onPassRaw}"（keep/discard/pr/merge）`);
+  }
+  if ((onPassRaw === "pr" || onPassRaw === "merge") && workspaceRaw !== "worktree") {
+    errors.push(`guard.onPass="${onPassRaw}" 需要 workspace="worktree"`);
   }
 
   if (hasGateStep && stopOnPass === false && maxIterations === undefined && !expiresAt) {

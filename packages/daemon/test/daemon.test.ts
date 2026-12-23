@@ -326,6 +326,56 @@ describe("v1.2.2 /runs 出口脱敏（K-05）", () => {
   });
 });
 
+describe("v2.0 mcp 事件源（P-05）", () => {
+  test("mcp 事件只接受 source=mcp；fs 任务拒绝 mcp 触发", async () => {
+    const home = tempHome();
+    const token = "mcp-token-1234567890";
+    const mcpJob = validateJob({
+      specVersion: 1,
+      id: "mcp-job",
+      name: "mcp-job",
+      trigger: { kind: "event", event: { type: "mcp" }, catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo mcp", timeoutSec: 5 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    const fsJob = validateJob({
+      specVersion: 1,
+      id: "fs-job2",
+      name: "fs-job2",
+      trigger: { kind: "event", event: { type: "fs", path: home, pattern: "**/*.nomatch" }, catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo fs", timeoutSec: 5 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    if (mcpJob.job) saveJobFile(join(home, "jobs"), mcpJob.job);
+    if (fsJob.job) saveJobFile(join(home, "jobs"), fsJob.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, fsPollMs: 10_000_000, log: () => {} });
+    try {
+      const noSource = await fetch(`${handle.baseUrl}/events/mcp-job`, {
+        method: "POST",
+        headers: { "x-pulse-token": token },
+      });
+      expect(noSource.status).toBe(409);
+      const withSource = await fetch(`${handle.baseUrl}/events/mcp-job`, {
+        method: "POST",
+        headers: { "x-pulse-token": token, "x-pulse-event-source": "mcp" },
+      });
+      expect(withSource.status).toBe(200);
+      expect(handle.store.listRuns("mcp-job", 5).length).toBe(1);
+      const wrongSource = await fetch(`${handle.baseUrl}/events/fs-job2`, {
+        method: "POST",
+        headers: { "x-pulse-token": token, "x-pulse-event-source": "mcp" },
+      });
+      expect(wrongSource.status).toBe(409);
+    } finally {
+      await handle.stop();
+    }
+  });
+});
+
 describe("v1.3 面板增强（L-05）", () => {
   test("包含最近运行与未 ACK，转义 HTML，不渲染 webhook 真值", () => {
     const home = tempHome();
