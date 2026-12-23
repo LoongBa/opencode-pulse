@@ -28,6 +28,7 @@ export const JOB_TEMPLATES: Record<string, JobTemplate> = {
     build: (id) =>
       build("daily-report", id, {
         specVersion: 1,
+        requires: ["git"],
         trigger: { kind: "cron", cron: "0 8 * * *", catchUp: false, overlap: "skip" },
         preGate: { command: "git log --since=yesterday --oneline", triggerOn: "output_changed", timeoutSec: 30 },
         pipeline: [
@@ -51,6 +52,7 @@ export const JOB_TEMPLATES: Record<string, JobTemplate> = {
     build: (id) =>
       build("loop-fix-tests", id, {
         specVersion: 1,
+        requires: ["pnpm"],
         trigger: { kind: "interval", intervalSec: 300, catchUp: false, overlap: "skip" },
         preGate: { command: "pnpm test --silent", triggerOn: "non_zero", timeoutSec: 120 },
         pipeline: [
@@ -103,6 +105,7 @@ export const JOB_TEMPLATES: Record<string, JobTemplate> = {
     build: (id) =>
       build("dep-bump", id, {
         specVersion: 1,
+        requires: ["npm"],
         trigger: { kind: "cron", cron: "30 7 * * 1", catchUp: false, overlap: "skip" },
         preGate: { command: "npm outdated --json", triggerOn: "non_zero", timeoutSec: 120 },
         pipeline: [
@@ -134,6 +137,7 @@ export const JOB_TEMPLATES: Record<string, JobTemplate> = {
     build: (id) =>
       build("pr-review-watch", id, {
         specVersion: 1,
+        requires: ["gh"],
         trigger: { kind: "interval", intervalSec: 900, catchUp: false, overlap: "skip" },
         preGate: { command: "gh pr list --state open --json number,title", triggerOn: "output_changed", timeoutSec: 60 },
         pipeline: [

@@ -5,13 +5,13 @@
 - 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`
 - 开发纪律：`AGENTS.md`（方案 → 独立评审 → 编码 → 独立复核 → 审核报告）
 - 当前迭代：`docs/3-开发迭代/任务看板.md`
-- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前 `1.3.0`）
+- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前 `1.3.1`）
 
 ## 快速开始
 
 ```bash
 bun install
-bun test            # 174 tests
+bun test            # 179 tests
 bun run typecheck   # tsc --noEmit
 ```
 
@@ -63,6 +63,6 @@ pulse hook install --hook pre-push --job <id>
 
 ## 状态
 
-已实现 v1.3：内核闭环、时区/DST、整轮重试、用量报表、常驻 `pulsed` 控制面、心跳与对账、事件（fs 轮询兜底 / webhook / hook）、通知治理（去重/免打扰/升级/ACK/提醒/digest）、worktree 隔离与回收、并发策略、任务模板与导入导出、只读面板。
+已实现 v1.3.1：内核闭环、时区/DST、整轮重试、用量报表、常驻 `pulsed` 控制面、心跳与对账、事件（fs 轮询兜底 / webhook / hook）、通知治理（去重/免打扰/升级/ACK/提醒/digest）、worktree 隔离与回收、并发策略、任务模板与导入导出、只读面板。
 
 未实现（依赖阻塞）：多宿主 Driver、MCP / A2A、`onPass=merge/pr`、`mcp` 事件源。

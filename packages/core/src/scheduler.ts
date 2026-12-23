@@ -128,8 +128,11 @@ export class Scheduler {
 
       const recent = this.store.countOccurrencesSince(job.id, now - 3_600_000);
       if (recent >= this.frequencyGuardPerHour) {
-        this.store.updateJobState(job.id, { status: "paused", nextDueAt: null }, now);
-        this.store.kvSet(`paused_reason:${job.id}`, "frequency_guard", now);
+        this.store.updateJobState(
+          job.id,
+          { status: "paused", nextDueAt: null, pausedReason: "frequency_guard" },
+          now,
+        );
         this.deps.log("warn", "job.paused_frequency_guard", { jobId: job.id, recent });
         skipped.push({ jobId: job.id, reason: "frequency_guard" });
         continue;
@@ -206,7 +209,8 @@ export class Scheduler {
     for (const job of this.jobs) {
       try {
         const retentionMs = parseDurationMs(job.retention.history);
-        this.store.prune(now, retentionMs);
+        this.store.prune(now, retentionMs, job.id);
+        this.store.pruneNotifications(now, retentionMs, job.id);
       } catch (error) {
         this.deps.log("warn", "retention.invalid", { jobId: job.id, error: (error as Error).message });
       }
@@ -225,6 +229,7 @@ export class Scheduler {
         }
       }
     }
+    this.store.pruneOrphanNotifications(now, 30 * 86_400_000);
     this.store.kvSet("last_prune_at", String(now), now);
   }
 

@@ -1,4 +1,5 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -134,6 +135,7 @@ function usage(): void {
       "  new [--template <name>] [--id <id>] [--list]  从内置模板创建任务",
       "  export --out <dir> [--raw]         导出任务（默认脱敏，不可回灌）",
       "  import <dir>                        导入任务（同名跳过）",
+      "  notifications [unacked] [--limit N] [--ack <id>]  通知列表 / ACK",
       "  run <job-id> [--dry]                立即执行（--dry 不执行副作用）",
       "  logs <job-id> [limit]               运行历史与步骤",
       "  usage [--by job|day] [--days 7] [--tz <zone>] [--json]  用量报表（tokens，不是成本）",
@@ -293,6 +295,32 @@ async function cmdExplain(expr: string, zone?: string): Promise<number> {
     process.stderr.write(`无法解析：${(error as Error).message}\n`);
     return 2;
   }
+}
+
+async function cmdNotifications(rest: string[], store: Store): Promise<number> {
+  const { positional, flags } = parseFlags(rest);
+  if (typeof flags.ack === "string") {
+    const ok = store.ackNotification(flags.ack, Date.now());
+    process.stdout.write(ok ? `已 ACK ${flags.ack}\n` : `未找到通知 ${flags.ack}\n`);
+    return ok ? 0 : 3;
+  }
+  const limitRaw = Number(flags.limit ?? "20");
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 200) : 20;
+  const unacked = flags.unacked === true || positional.includes("unacked");
+  const rows = unacked ? store.pendingAcks(Date.now(), limit) : store.listNotifications(limit);
+  if (rows.length === 0) {
+    process.stdout.write("(无通知)\n");
+    return 0;
+  }
+  for (const row of rows) {
+    const ack = "ackAt" in row ? row.ackAt : null;
+    const id = row.id;
+    const severity = "severity" in row ? row.severity : "critical";
+    const summary = "summary" in row && row.summary ? redactKnown(row.summary, secrets) : "";
+    process.stdout.write(`${id.slice(0, 8)} | ${severity} | ${new Date(row.createdAt).toISOString()} | ${ack ? "已ACK" : "未ACK"} | ${summary}\n`);
+  }
+  process.stdout.write(`共 ${rows.length} 条${unacked ? "（未 ACK）" : ""}\n`);
+  return 0;
 }
 
 async function cmdNew(rest: string[], store: Store, now: number): Promise<number> {
@@ -485,43 +513,122 @@ async function cmdUsage(store: Store, by: string, days: number, options: { zone?
   return 0;
 }
 
-async function cmdDoctor(store: Store, now: number): Promise<number> {
+function resolveBinary(bin: string): string | null {
+  const found = Bun.which(bin);
+  if (found) return found;
+  if (process.platform === "win32") {
+    return Bun.which(`${bin}.cmd`) ?? Bun.which(`${bin}.exe`) ?? null;
+  }
+  return null;
+}
+
+function firstToken(command: string): string | null {
+  const match = /^"?([A-Za-z0-9_.\\/\-]+)"?/.exec(command.trim());
+  return match ? match[1] ?? null : null;
+}
+
+function collectRequiredBinaries(job: PulseJob): string[] {
+  const bins = new Set<string>(job.requires ?? []);
+  if (job.preGate) {
+    const bin = firstToken(job.preGate.command);
+    if (bin) bins.add(bin);
+  }
+  for (const step of job.pipeline) {
+    if (step.runner !== "shell" || !step.command) continue;
+    const bin = firstToken(step.command);
+    if (bin) bins.add(bin);
+  }
+  return [...bins];
+}
+
+function fileSize(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+async function cmdDoctor(_store: Store, now: number): Promise<number> {
   const { jobs, errors } = loadJobs();
   let problems = 0;
   process.stdout.write(`PULSE_HOME: ${HOME}\n`);
-  process.stdout.write(`DB: ${existsSync(DB_PATH) ? DB_PATH : "（尚未创建）"}\n`);
+  const dbFiles = [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`].filter((path) => existsSync(path));
+  const dbSize = dbFiles.reduce((sum, path) => sum + fileSize(path), 0);
+  process.stdout.write(`DB: ${existsSync(DB_PATH) ? `${DB_PATH}（主库+WAL 共 ${(dbSize / 1024 / 1024).toFixed(2)} MB；文件不自动缩容）` : "（尚未创建）"}\n`);
   process.stdout.write(`任务目录: ${REPO_JOBS_DIR} | ${JOBS_DIR}\n`);
   process.stdout.write(`任务数：${jobs.length}\n`);
   for (const error of errors) {
     problems += 1;
     process.stdout.write(`  [ERR] ${error.path}: ${error.errors.join("; ")}\n`);
   }
-  const emit = Bun.which("git");
-  if (!emit) {
-    process.stdout.write("  [WARN] 未检测到 git，git 条件不可用\n");
+  if (!Bun.which("git")) {
+    process.stdout.write("  [WARN] 未检测到 git，git 相关任务不可用\n");
   }
-  for (const job of jobs) {
-    if (job.requires) {
-      for (const binary of job.requires) {
-        if (!Bun.which(binary)) {
-          problems += 1;
-          process.stdout.write(`  [ERR] ${job.id} 缺少依赖二进制：${binary}\n`);
-        }
+
+  let db: Database | null = null;
+  if (existsSync(DB_PATH)) {
+    try {
+      db = new Database(DB_PATH, { readonly: true });
+    } catch {
+      process.stdout.write("  [WARN] 无法以只读方式打开数据库，跳过运行态检查\n");
+    }
+  }
+  if (db) {
+    try {
+      const heartbeat = db.query("SELECT value FROM kv_state WHERE key = 'heartbeat_at'").get() as
+        | { value: string }
+        | null;
+      const tick = db.query("SELECT value FROM kv_state WHERE key = 'tick_at'").get() as { value: string } | null;
+      const ageOf = (value: string | undefined): string => {
+        if (!value) return "无";
+        return `${Math.round((now - Number(value)) / 1000)}s 前`;
+      };
+      process.stdout.write(`心跳：${ageOf(heartbeat?.value)} · 调度：${ageOf(tick?.value)}\n`);
+      const stale = db
+        .query(
+          "SELECT COUNT(*) AS total FROM runs WHERE status IN ('running','queued') AND started_at < ?",
+        )
+        .get(now - 10 * 60_000) as { total: number } | null;
+      if ((stale?.total ?? 0) > 0) {
+        problems += 1;
+        process.stdout.write(`  [ERR] 存在 ${stale?.total} 条超过 10 分钟未收口的 running run（重启对账会标记为 interrupted）\n`);
       }
-    }
-    if (job.status === "tripped") {
-      process.stdout.write(`  [WARN] ${job.id} 处于 tripped，需人工 resume\n`);
-    }
-    const runs = store.listRuns(job.id, 1);
-    if (job.guard.expectRunWithin && runs.length > 0) {
-      const last = runs[0];
-      if (last) {
-        const expected = Number(job.guard.expectRunWithin.replace(/[^0-9]/g, "")) * 60_000;
-        if (now - last.startedAt > expected) {
+      const paused = db
+        .query("SELECT id, paused_reason FROM jobs WHERE status = 'paused'")
+        .all() as Array<{ id: string; paused_reason: string | null }>;
+      for (const row of paused) {
+        process.stdout.write(`  [INFO] ${row.id} 已暂停：${row.paused_reason ?? "未记录原因"}\n`);
+      }
+      const rows = db.query("SELECT job_id, MAX(started_at) AS last FROM runs GROUP BY job_id").all() as Array<{
+        job_id: string;
+        last: number;
+      }>;
+      const lastByJob = new Map(rows.map((row) => [row.job_id, row.last]));
+      for (const job of jobs) {
+        if (!job.guard.expectRunWithin) continue;
+        const last = lastByJob.get(job.id);
+        const minutes = Number(job.guard.expectRunWithin.replace(/[^0-9]/g, ""));
+        if (last !== undefined && now - last > minutes * 60_000) {
           problems += 1;
           process.stdout.write(`  [ERR] ${job.id} 超过 expectRunWithin 未运行\n`);
         }
       }
+    } finally {
+      db.close();
+    }
+  }
+
+  for (const job of jobs) {
+    const bins = collectRequiredBinaries(job);
+    for (const bin of bins) {
+      if (!resolveBinary(bin)) {
+        problems += 1;
+        process.stdout.write(`  [WARN] ${job.id} 依赖命令未找到：${bin}\n`);
+      }
+    }
+    if (job.status === "tripped") {
+      process.stdout.write(`  [WARN] ${job.id} 处于 tripped，需人工 resume\n`);
     }
   }
   process.stdout.write(problems === 0 ? "自检通过\n" : `自检发现 ${problems} 个问题\n`);
@@ -653,6 +760,8 @@ async function main(argv: string[]): Promise<number> {
         return await cmdDaemon(rest);
       case "new":
         return await cmdNew(rest, store, now);
+      case "notifications":
+        return await cmdNotifications(rest, store);
       case "export":
         return await cmdExport(rest);
       case "import":

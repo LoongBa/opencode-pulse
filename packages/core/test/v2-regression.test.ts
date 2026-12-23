@@ -58,7 +58,7 @@ describe("v2 复核：旧库迁移（B1）", () => {
     const versions = (store as unknown as { db: Database }).db
       .query("SELECT version FROM schema_migrations ORDER BY version")
       .all() as Array<{ version: number }>;
-    expect(versions.map((row) => row.version)).toEqual([1, 2, 3, 4]);
+    expect(versions.map((row) => row.version)).toEqual([1, 2, 3, 4, 5]);
     store.close();
   });
 });

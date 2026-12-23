@@ -116,6 +116,10 @@ const MIGRATIONS: string[] = [
   `,
   `
   ALTER TABLE notifications ADD COLUMN summary TEXT;
+  CREATE INDEX IF NOT EXISTS idx_notifications_job_created ON notifications(job_id, created_at);
+  `,
+  `
+  ALTER TABLE jobs ADD COLUMN paused_reason TEXT;
   `,
 ];
 
@@ -127,6 +131,7 @@ interface JobRow {
   status: string;
   rules_version: number;
   next_due_at: number | null;
+  paused_reason: string | null;
   consecutive_failures: number;
   iteration: number;
   source_path: string | null;
@@ -303,6 +308,7 @@ export class Store {
     patch: {
       status?: JobStatus;
       nextDueAt?: number | null;
+      pausedReason?: string | null;
       consecutiveFailures?: number;
       iteration?: number;
       enabled?: boolean;
@@ -316,12 +322,14 @@ export class Store {
     const failures = patch.consecutiveFailures ?? current.consecutive_failures;
     const iteration = patch.iteration ?? current.iteration;
     const enabled = patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : current.enabled;
+    const pausedReason =
+      patch.pausedReason !== undefined ? patch.pausedReason : status === "active" ? null : current.paused_reason;
     this.db
       .query(
-        `UPDATE jobs SET status = ?, next_due_at = ?, consecutive_failures = ?, iteration = ?,
+        `UPDATE jobs SET status = ?, next_due_at = ?, paused_reason = ?, consecutive_failures = ?, iteration = ?,
           enabled = ?, updated_at = ? WHERE id = ?`,
       )
-      .run(status, nextDueAt, failures, iteration, enabled, now, id);
+      .run(status, nextDueAt, pausedReason, failures, iteration, enabled, now, id);
   }
 
   removeJob(id: string): void {
@@ -719,22 +727,67 @@ export class Store {
     this.db.exec("VACUUM;");
   }
 
-  prune(now: number, retentionMs: number): number {
+  prune(now: number, retentionMs: number, jobId?: string): number {
     const cutoff = now - retentionMs;
+    const scoped = jobId !== undefined;
     let removed = 0;
     this.db.transaction(() => {
       this.db
         .query(
           `DELETE FROM steps WHERE run_id IN (
              SELECT id FROM runs WHERE started_at < ? AND status NOT IN ('running','queued')
+             ${scoped ? "AND job_id = ?" : ""}
            )`,
         )
-        .run(cutoff);
+        .run(...(scoped ? [cutoff, jobId] : [cutoff]));
       const result = this.db
-        .query("DELETE FROM runs WHERE started_at < ? AND status NOT IN ('running','queued')")
-        .run(cutoff);
+        .query(
+          `DELETE FROM runs WHERE started_at < ? AND status NOT IN ('running','queued')
+           ${scoped ? "AND job_id = ?" : ""}`,
+        )
+        .run(...(scoped ? [cutoff, jobId] : [cutoff]));
       removed = Number(result.changes ?? 0);
     })();
     return removed;
+  }
+
+  pruneNotifications(now: number, retentionMs: number, jobId?: string): number {
+    const cutoff = now - retentionMs;
+    const scoped = jobId !== undefined;
+    let removed = 0;
+    this.db.transaction(() => {
+      const rows = this.db
+        .query(
+          `SELECT id FROM notifications
+           WHERE created_at < ? AND NOT (severity = 'critical' AND ack_at IS NULL)
+           ${scoped ? "AND job_id = ?" : ""}`,
+        )
+        .all(...(scoped ? [cutoff, jobId] : [cutoff])) as Array<{ id: string }>;
+      const result = this.db
+        .query(
+          `DELETE FROM notifications
+           WHERE created_at < ? AND NOT (severity = 'critical' AND ack_at IS NULL)
+           ${scoped ? "AND job_id = ?" : ""}`,
+        )
+        .run(...(scoped ? [cutoff, jobId] : [cutoff]));
+      removed = Number(result.changes ?? 0);
+      for (const row of rows) {
+        this.db.query("DELETE FROM kv_state WHERE key LIKE ?").run(`reminder:${row.id}:%`);
+        this.db.query("DELETE FROM kv_state WHERE key = ?").run(`reminder_count:${row.id}`);
+      }
+    })();
+    return removed;
+  }
+
+  pruneOrphanNotifications(now: number, retentionMs: number): number {
+    const cutoff = now - retentionMs;
+    const result = this.db
+      .query(
+        `DELETE FROM notifications
+         WHERE created_at < ? AND NOT (severity = 'critical' AND ack_at IS NULL)
+           AND job_id NOT IN (SELECT id FROM jobs)`,
+      )
+      .run(cutoff);
+    return Number(result.changes ?? 0);
   }
 }

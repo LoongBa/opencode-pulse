@@ -337,7 +337,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "1.3.0",
+          version: "1.3.1",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -478,11 +478,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       if (pathname === "/doctor" && req.method === "GET") {
         const loaded = loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]);
         const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+        const pausedRows = loaded.jobs
+          .map((job) => store.getJobRow(job.id))
+          .filter((row): row is NonNullable<typeof row> => row !== null && row.status === "paused")
+          .map((row) => ({ id: row.id, pausedReason: row.paused_reason }));
+        const stale = store.listRecentRuns(50).filter((run) => run.status === "running").length;
         return json({
           ok: loaded.errors.length === 0,
           home,
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           jobs: loaded.jobs.length,
+          paused: pausedRows,
+          staleRunning: stale,
           errors: loaded.errors,
         });
       }
