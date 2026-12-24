@@ -12,7 +12,7 @@
 - 目标：本地无人值守的「调度 · 编排 · 投递」层，统一 cron / once / 事件 / Loop 自修正循环
 - 首选宿主：OpenCode v2.4+；其他 harness 排期；MCP / A2A 属未来版本
 - 运行时：TypeScript + Bun；存储：单文件 SQLite（`bun:sqlite`）
-- 方案权威源：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`（总纲）
+- 方案权威源：`docs/OpenCode-Pulse-产品设计方案-v3.1.md`（总纲）
 
 ## 2. 版本体系
 
@@ -83,7 +83,7 @@
 | 目录/版本/文档放哪 | `docs/目录结构与版本管理规则.md` |
 | 当前迭代做什么、做到哪 | `docs/3-开发迭代/任务看板.md` |
 | 本轮方案与验收 | `docs/3-开发迭代/{子系统}/V{major}/{主题}-开发方案.md` |
-| 产品能力与边界 | `docs/OpenCode-Pulse-产品设计方案-v3.0.md` |
+| 产品能力与边界 | `docs/OpenCode-Pulse-产品设计方案-v3.1.md` |
 | 架构取舍理由 | `docs/adr/` |
 | 文档模板 | `docs/模板/` |
 | 子系统怎么划分 | `docs/AGENTS.md` |

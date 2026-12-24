@@ -1,13 +1,13 @@
-# 产品设计方案：OpenCode Pulse（总纲 v3.0）
+# 产品设计方案：OpenCode Pulse（总纲 v3.1）
 
 | 文档属性 | 内容 |
 | :--- | :--- |
 | **产品名称** | OpenCode Pulse（`opencode-pulse`，常驻内核 `pulsed`） |
-| **文档版本** | v3.0（**总纲**）——合并并取代 v1.0《OpenCode Pulse》、v0.1《OpenCode Flow》、v2.0《统一设计方案》 |
-| **产品主版本路线** | **v1.0（OC 最小闭环）→ v2.0（OC 生产级无人值守）→ v3.0（多宿主扩展）→ v4.0（MCP / A2A 生态化）** |
+| **文档版本** | v3.1（**总纲**）——v3.0 合并原三份方案；v3.1 增补 ADR13/14/15 落地状态与 V2 分支进展 |
+| **产品主版本路线** | 能力分组：v1.0（OC 闭环）→ v2.0（无人值守）→ v3.0（多宿主）→ v4.0（MCP/A2A）。**实际发版（ADR14/ADR15）**：`1.0`–`1.4` 已发布（master）；`2.0.0-rc.1`–`2.2.0` 在 `V2` 分支，稳定 2.x 待真实联调 |
 | **首选宿主** | OpenCode v2.4+（Desktop / TUI / 共享本地服务）——**v1.0 / v2.0 只做 OC，不掺任何第二宿主** |
 | **后续宿主** | DeepSeek Harness（DSH）→ Claude Code / Codex CLI / 通用 CLI（排期见第十章） |
-| **未来能力** | MCP Server、A2A Agent 暴露（v4.0，v1–v3 只做接口与数据预留，不实现） |
+| **协议面状态** | MCP stdio 与 A2A 子集已随 `V2` 交付（`2.1`/`2.2`）；完整 A2A（streaming/push/exposures/限流细化）与真实互通仍待联调 |
 | **目标用户** | 重度依赖 OpenCode 做日常开发、巡检与自动化编码的个人开发者 |
 | **许可 / 前提** | MIT ｜ 单机单用户 ｜ 个人仓库可信 ｜ Bun/Node 运行时可用 |
 | **输入基线** | 原生 `/automation` 能力分析 · `opencode-plugin-loop` 等周边插件 · DSH 生态调研（附录 A） |
@@ -31,6 +31,38 @@
 
 ---
 
+## 〇、实现状态（v3.1 更新，2026-12-24）
+
+**已交付（master · 稳定线）**
+
+| 版本 | 内容 | 证据 |
+| --- | --- | --- |
+| `v1.0.0` | 内核闭环：spec/cron/preGate/pipeline/runners/gate/guards/store/engine/scheduler | tag `v1.2.2` 前序；`A-内核/V1/内核最小闭环-*` |
+| `v1.1.0` | 时区/DST（ADR13）、整轮重试、用量报表 | `A-内核/V1/时区与重试补全-*` |
+| `v1.1.1` | 用量按行分日 / LRU / 30 分钟 DST | `用量精度与清理-开发方案.md` |
+| `v1.2.0` | 常驻 `pulsed` 控制面、心跳/对账、通知治理、worktree（库）、`queue_one` | `B-守护与运维/V1/常驻守护与控制面-*` |
+| `v1.2.1` | fs 事件（轮询兜底）、worktree 会话、parallel 槽、时区统一、展示脱敏 | `事件接线与隔离补全-*` |
+| `v1.2.2` | digest 聚合、keep 回收、存储即脱敏 | `回收与聚合-*`（tag `v1.2.2`） |
+| `v1.3.0` | 告警升级、ACK 提醒、模板库、导入导出、面板 | `模板与告警闭环-*` |
+| `v1.3.1` | 保留清理、模板依赖、doctor 深度、`paused_reason` 落列 | `保留清理与自检-*`（tag `v1.3.1`） |
+| `v1.4.0` | 源路径作用域对账、`pulse maintenance`（含 VACUUM）、doctor 僵尸/体积 | `配置对账与维护-*`（tag `v1.4.0`） |
+
+**已交付（V2 分支 · 预发布线）**
+
+| 版本 | 内容 | 证据 |
+| --- | --- | --- |
+| `2.0.0-rc.1` | `RunnerDriver`/能力降级、MCP stdio（换行 JSON-RPC）、worktree PR/merge、mcp 事件 | `V2/多宿主与协议面-*` |
+| `2.0.0-rc.2` | job 级 `driver`/`driverCommand`、driver 失败分类、doctor 驱动检查 | `V2/驱动接线-*` |
+| `2.1.0` | A2A 子集（agent card / message/send 幂等 / tasks get·cancel 真 abort / `a2aLimitPerHour` 由 2.2 补） | `V2/A2A协议面-*` |
+| `2.2.0` | CI（bun 1.4.5 + encoding/typecheck/test）、编码门禁单一权威、A2A 限流、`/stats`+`pulse stats` | `V2/CI与运维面-*` |
+
+**未完成（依赖阻塞）**
+
+- 真实第二宿主（DSH / Claude Code）联调；真实 MCP 客户端互通；真实远端 PR/merge（ADR15 三条准入）
+- A2A 完整规范：streaming、push notifications、`exposures` 表、独立配额细化
+- `session: inherit` 在非 OC 环境、会话自愈（需宿主能力）
+
+---
 ## 一、背景与问题定义
 
 ### 1.1 原生 automations 的能力缺口
@@ -128,7 +160,7 @@ OpenCode v2.4 起 `/automation` 内置 `at` / `every` / `cron` / `MCP event` 四
 * 替代 GitHub Actions 等 CI。
 * 低代码画布编排器。
 * 引入 Prometheus / 外部指标栈（除非确需大盘）。
-* 在 v1–v3 暴露 MCP / A2A（只做预留）。
+* 不在 `1.x` 暴露 MCP / A2A；`V2` 分支已交付 MCP stdio 与 A2A 子集（见 §0 与 §10）。
 
 ---
 
@@ -208,7 +240,7 @@ opencode-pulse/
 │   ├── cli/         # pulse list|add|run|logs|cost|doctor|export|import|daemon
 │   ├── adapter-oc/  # OpenCode 薄壳：/loop、/pulse、工具注册、sessionId/cwd 捕获
 │   ├── drivers/     # opencode-driver（v1）｜dsh / cli（v3）
-│   └── mcp-server/  # v4.0
+│   └── mcp-server/  # 换行 JSON-RPC stdio，5 工具（V2）
 ```
 
 ### 4.1 调度引擎（Scheduler）
@@ -415,7 +447,7 @@ trigger:
 | `fs` | 本地文件变更（debounce 默认 2s） | 忽略 `.git`、`node_modules`、`.pulse` 自身 |
 | `hook` | git hook（`post-commit` / `pre-push`） | 由 `pulse hook install` 安装，**只提示不阻断**（除非显式 `blocking`） |
 | `webhook` | 入站 HTTP（`127.0.0.1` + 路径 token + 可选 HMAC） | 防伪造：token 失败 401，不做公网暴露 |
-| `mcp` | MCP 事件（对齐原生 `MCP event`） | v2.0 起 |
+| `mcp` | MCP 事件（对齐原生 `MCP event`） | 已实现（V2：`event.type=mcp` + 显式 `x-pulse-event-source`） |
 
 事件与定时**共用**同一执行链路、同一套 `overlap` / 资源锁 / 幂等 / 熔断；差异仅在触发源。
 
@@ -466,7 +498,7 @@ grants:
 | `POST` | `/runs/:id/retry` | `{from?: stepId, rerun?: boolean}` —— 手动重试 / 断点续跑（R3） |
 | `POST` | `/runs/:id/cancel` | 取消排队或运行中的 run |
 
-**v4.0 只做一层 MCP 包装**：把上表收敛为 5 个工具，不改内核语义——这就是为什么控制面必须在 v1.0 就定死契约。
+**MCP 已按「只包一层」落地（`2.0.0-rc.1`）**：把上表收敛为 5 个工具，内核语义未改——控制面契约在 v1.0 冻结的收益在此兑现。
 
 ### 4.14 OC 宿主落地（v1.0 具体形态）
 
@@ -584,7 +616,7 @@ notifications(id, job_id, run_id, channel, kind, fingerprint, sent_at, ack_at)
 
 kv_state(key TEXT PRIMARY KEY, value, updated_at)   -- preGate hash / heartbeat / 锁租约
 
--- v4.0 预留，v1–v3 不写入
+-- 预留（A2A 完整暴露用；V2 的 A2A 子集使用 `a2a_tasks` 表，见迁移 v6）
 exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, enabled)
 ```
 
@@ -723,11 +755,12 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 
 ## 十、主版本拆分与排期
 
-> 原则：**v1.0 / v2.0 只做 OpenCode**，把 OC 做透再谈第二宿主；MCP / A2A 压到 v4.0。
-> **发版号说明（ADR14）**：下表 v1.0–v4.0 是**能力分组标签**，不是发版号。实际发版按「能力扩展走次版本、架构拐点才升主版本」执行——当前 `v1.0.0`（内核）→ `v1.1.0`（时区/重试）→ `v1.1.1`（用量精度）→ `v1.2.0`（常驻守护与控制面）→ `v1.2.1`（事件/隔离）→ `v1.2.2`（回收与聚合）。下次升主版本只发生在引入第二宿主或对外暴露 MCP/A2A 时。
+> **排期已按 ADR15 调整**：原「MCP/A2A 压到 v4.0」被取代——多宿主、MCP、A2A 子集已在 `V2` 分支交付预发布版本；本节的 v1.0–v4.0 仅作为**能力分组标签**。
+> **发版号（ADR14）**：能力扩展走次版本，架构拐点才升主版本。已发布 `1.0.0 → 1.1.0 → 1.1.1 → 1.2.0 → 1.2.1 → 1.2.2 → 1.3.0 → 1.3.1 → 1.4.0`；`V2` 线 `2.0.0-rc.1 → 2.0.0-rc.2 → 2.1.0 → 2.2.0`。
+> **稳定 2.x 准入（ADR15）**：真实第二宿主、真实 MCP 客户端、真实 PR 各跑通一次；未达成前只发 `rc`/预发布。
 > 工期为单人自用的相对估算，非承诺。
 
-### v1.0 —— OC 最小闭环（MVP，约 2–3 天）
+### v1.0 —— OC 最小闭环（MVP，约 2–3 天）｜**已完成（1.0.0）**
 
 | 项 | 内容 |
 | :--- | :--- |
@@ -744,7 +777,7 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 | **不做** | 守护进程、worktree、事件触发、webhook 投递、DAG、多宿主、MCP/A2A |
 | **验收** | `/loop 2m --verify "pnpm test" --max 5` 跑通「修错 → 测过 → 自动停机 → 通知」；巡检无变更时 0 Token；进程重启不产生重复 run |
 
-### v2.0 —— OC 生产级无人值守（约 4–6 天）
+### v2.0 —— OC 生产级无人值守（约 4–6 天）｜**已完成（1.2.0–1.4.0）**
 
 | 项 | 内容 |
 | :--- | :--- |
@@ -758,7 +791,7 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 | **运维** | `/pulse doctor`、`/pulse cost`、`/pulse explain`、只读仪表盘、`export/import` |
 | **验收** | 关闭所有终端与 OC 窗口后定时保洁任务仍在独立分支按时完成、主工作区干净；同 repo 双任务不冲突；模拟死循环第 3 轮熔断；连续告警 1h 内只收到 1 条 + 计数；`pulse doctor` 能发现心跳中断与僵尸任务 |
 
-### v3.0 —— 多宿主扩展（按需，约 3–5 天）
+### v3.0 —— 多宿主扩展（按需，约 3–5 天）｜**已交付（V2 2.0.0-rc.1/rc.2），真实联调待完成**
 
 | 项 | 内容 |
 | :--- | :--- |
@@ -767,10 +800,11 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 | **其它** | `GenericCliDriver`（Claude Code `claude -p --resume`、Codex CLI）+ 命令行模板与输出解析配置 |
 | **能力降级** | 弱宿主自动降级：`queue_one`→`skip`、精准 Token→估算、原生非交互→提示词约束 |
 | **准入条件** | v2.0 在 OC 上稳定运行 ≥ 2 周；`core` 与 `adapter-oc` 无反向依赖 |
+| **实际状态** | 驱动接口、能力降级、`buildDriverForJob`、doctor 检查已交付；真实 DSH/Claude 联调阻塞 |
 | **验收** | 同一份 job 配置在 OC 与 DSH 共用同一队列与熔断，不出现双触发；关掉任一宿主另一端照常调度 |
 | **不做** | MCP / A2A 暴露；跨机同步 |
 
-### v4.0 —— MCP / A2A 生态化（未来）
+### v4.0 —— MCP / A2A 生态化（未来）｜**MCP 已完成（V2）；A2A 子集已完成（2.1/2.2），完整规范待续**
 
 | 项 | 内容 |
 | :--- | :--- |
@@ -778,6 +812,7 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 | **A2A** | 把 job 暴露为可被外部 Agent 调用的能力：`exposures` 表补齐 `capability / input_schema / output_schema / auth_mode`；入站鉴权 + 速率限制 + 幂等 |
 | **治理** | 能力级 ACL（哪些 job 允许外部调用）、外部调用审计、调用预算 |
 | **准入条件** | v3.0 多宿主稳定；控制面契约已冻结一个大版本 |
+| **实际状态** | MCP stdio（5 工具）与 A2A 子集（agent card / message/send / tasks get·cancel / 限流）已交付；streaming/push/exposures 未做 |
 | **验收** | 外部 MCP 客户端可创建/查询/触发任务；外部 Agent 经 A2A 调用一个 job 并收到结构化结果，全程留审计 |
 
 ### 版本依赖与兼容策略
@@ -814,11 +849,14 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 | ADR-5 | 上下文压缩放内核层 | 宿主 API 多变，行为需跨宿主一致 |
 | ADR-6 | 工具数压到 5 个 | Schema 开销直接吃 Token（dsh-cron 经验） |
 | ADR-7 | v1/v2 只做 OC | 优先把单宿主做透，避免“最小公分母” |
-| ADR-8 | MCP / A2A 放 v4，但控制面契约 v1 就冻结 | 后续只包一层，不改内核 |
+| ADR-8 | MCP / A2A 放 v4，但控制面契约 v1 就冻结 | 后续只包一层，不改内核（排期部分**被 ADR-15 取代**） |
 | ADR-9 | 默认不补跑、不伪造成功 | 无人值守场景“静默错误”比“漏跑”更贵 |
 | ADR-10 | 条件判断分四层（触发期 / preGate / 步骤 / 门禁），不合并 | L1 是声明式轻判断（毫秒、无进程），L2 是命令式重判断；合并会逼用户为“周五不上班”fork 一个脚本 |
 | ADR-11 | 重试分三层（步骤 / 整轮 / 手动断点续跑） | 只有整轮重试 = 修一个错付一次全量成本；只有自动重试 = 人修完环境后无法复用已完成步骤 |
 | ADR-12 | 品牌层 `Pulse`，发布层 `opencode-pulse` | v1 只支持 OC 时名实相符、可搜索；v3 多宿主无需改名（见附录 D） |
+| ADR-13 | DST 语义：春跳跳过、秋重取较早 | 顺延会与真实时刻撞车产生双执行；与「不补跑」一致（`ADR13-定时任务DST语义.md`） |
+| ADR-14 | 版本节奏：能力扩展走次版本，架构拐点才升主版本 | 避免把「加守护进程」当产品代际（`ADR14-版本节奏.md`） |
+| ADR-15 | 多宿主与 MCP 提前到 `V2` 分支（rc）；稳定 2.x 需真实联调证据 | 接口需第二宿主压力测试；无真实互通不得宣称稳定（`ADR15-多宿主与MCP提前.md`） |
 
 ---
 
@@ -836,11 +874,11 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 
 **结论**：复杂部分 90% 与宿主无关 → 「单内核 + 双向薄适配」可行；但**排期必须在 OC 之后**（v3.0）。
 
-### 附录 B：MCP / A2A 预留清单（v4.0 才实现）
+### 附录 B：MCP / A2A 实现与预留清单（v3.1 更新）
 
-* **已预留（v1 起）**：控制面 4.13 端点与语义、job spec 字段、`runs/steps` 结构化结果、`exposures` 表结构。
-* **v4.0 需新增**：MCP transport 适配、tool schema 生成、A2A 消息封装（task submit / status / result）、外部调用鉴权与 ACL、外部调用审计与预算。
-* **明确不做**：公网暴露、跨机发现、多租户配额。
+* **已实现（V2）**：MCP stdio（换行 JSON-RPC，`initialize/ping/tools`，5 工具，`isError`）；A2A 子集（`/.well-known/agent-card.json`、`message/send` + `messageId` 幂等、`tasks/get|cancel`、`a2aLimitPerHour`、`a2a_tasks` 表迁移 v6）；控制面经 daemon token 护栏。
+* **仍预留**：A2A streaming（SSE）、push notifications、`exposures` 表（capability/input_schema/output_schema/auth_mode）、能力级 ACL、外部调用审计与预算、跨机发现。
+* **明确不做**：公网暴露、多租户配额。
 
 ### 附录 C：术语
 
@@ -938,4 +976,4 @@ exposures(job_id, protocol, capability, input_schema, output_schema, auth_mode, 
 
 ---
 
-*OpenCode Pulse · 产品设计方案 总纲 v3.0 · 主版本 v1.0 → v4.0 · 优先 OpenCode，其他 harness 排期，MCP / A2A 未来*
+*OpenCode Pulse · 产品设计方案 总纲 v3.1 · 能力分组 v1.0 → v4.0 · 已发布 1.4.0（master）与 2.2.0（V2，预发布）· 稳定 2.x 待真实联调*

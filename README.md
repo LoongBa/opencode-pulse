@@ -1,94 +1,128 @@
 # OpenCode Pulse
 
-本地无人值守的「调度 · 编排 · 投递」层：统一 cron / once / 事件触发 / Loop 自修正循环，零 Token 优先。
+本地无人值守的「调度 · 编排 · 投递」层：统一 **cron / once / 事件 / Loop 自修正循环**，零 Token 优先，单文件 SQLite，无外部服务依赖。
 
-- 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`
+- 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.1.md`
 - 开发纪律：`AGENTS.md`（方案 → 独立评审 → 编码 → 独立复核 → 审核报告）
-- 当前迭代：`docs/3-开发迭代/任务看板.md`
-- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.2.0`）
+- 当前迭代与阻塞：`docs/3-开发迭代/任务看板.md`
+- 版本节奏：`docs/adr/ADR14-版本节奏.md`；多宿主/MCP 排期：`docs/adr/ADR15-多宿主与MCP提前.md`
+
+## 版本与分支
+
+| 分支 / 版本 | 内容 | 状态 |
+| --- | --- | --- |
+| `master` · **v1.4.0** | 内核闭环、时区/DST、整轮重试、用量、常驻 `pulsed`、事件、通知治理、worktree 隔离、模板与导入导出、配置对账与维护 | 稳定线（tag：`v1.2.2` / `v1.3.1` / `v1.4.0`） |
+| `V2` · **v2.2.0** | 多宿主 Driver、MCP stdio、worktree PR/merge、mcp 事件、A2A 子集、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
+
+> 发版纪律（ADR14）：能力扩展走次版本，只有引入第二宿主或对外 MCP/A2A 才升主版本。
+> ADR15 准入门槛：真实第二宿主（DSH/Claude）、真实 MCP 客户端、真实 PR 各跑通一次，才可宣称稳定 `2.x`。
 
 ## 快速开始
 
 ```bash
 bun install
-bun test            # 214 tests
-bun run typecheck   # tsc --noEmit
-bun run check:encoding
+bun run check:encoding    # UTF-8 无 BOM / LF（CI 同款）
+bun run typecheck         # tsc --noEmit
+bun test                  # 214 tests
 ```
 
 ```bash
-# 1) 用模板建一个任务
+# 1) 用模板建任务
 bun run pulse new --list
 bun run pulse new daily-report --id my-daily
 
-# 2) 手动跑一次 / 预演（不产生副作用）
+# 2) 手动执行 / 预演（dry-run 不产生副作用）
 bun run pulse run my-daily --dry
 bun run pulse run my-daily
 
-# 3) 常驻守护（前台；Ctrl+C 停止）
+# 3) 前台守护（Ctrl+C 停止）
 PULSE_PORT=8787 bun run pulse daemon start
-bun run pulse daemon status          # 读 /health
+bun run pulse daemon status
 ```
 
-后台保活：
+后台常驻（只打印/写入系统服务模板，需按提示注册）：
 
 ```bash
-bun run pulse daemon install          # 只打印 launchd/systemd/schtasks 内容
-bun run pulse daemon install --apply  # 写入模板文件（仍需按提示注册到系统）
+bun run pulse daemon install            # 打印 launchd / systemd / schtasks
+bun run pulse daemon install --apply    # 写入模板文件
 ```
-
-> `daemon start` 为前台运行；后台常驻请用 `daemon install` + 系统服务（Bun 退出会回收子进程，故不提供 spawn 后台化）。
 
 ## 常用命令
 
 ```bash
-pulse list | status | doctor
+pulse list | status | doctor | stats
 pulse run <id> [--dry]
 pulse logs <id> [limit]
 pulse retry <run-id> [--from step] [--rerun]
 pulse explain "<cron>" [--tz Asia/Shanghai]
 pulse usage [--by job|day] [--days 7] [--tz <zone>] [--json]
-pulse export --out <dir> [--raw]      # 默认脱敏导出，不可回灌
-pulse import <dir>                    # 同 id 跳过
+pulse notifications [unacked] [--ack <id>]
+pulse maintenance [--vacuum] [--days 30]
+pulse export --out <dir> [--raw]        # 默认脱敏导出，不可回灌
+pulse import <dir>                      # 同 id 跳过
 pulse hook install --hook pre-push --job <id>
+pulse mcp                               # stdio MCP 服务（V2，需 daemon 运行）
 ```
+
+## 核心能力
+
+**调度**：`cron`（IANA 时区 + DST：春跳跳过/秋重取早，ADR13）、`at`、`interval`、`adaptive`、`event`（fs / hook / webhook / mcp）、`manual`；`overlap`（skip / queue_one / parallel 需 worktree）、资源锁、频次护栏、休眠重算不补跑。
+
+**零 Token**：`preGate` 三模式（`non_zero` / `zero` / `output_changed`）+ `[PULSE_NOOP]` 静默；条件四层（触发期 `onlyIf/skipIf/maintenanceWindow` → preGate → 步骤 `when` → `gate`）。
+
+**执行**：pipeline（线性/DAG、传值、重试、断点续跑、硬超时、进程组强杀）；runner：`shell` / `http` / `llm` / `builtin` / `code`；Driver（V2）：`opencode` / `dsh` / `generic-cli`，能力不足自动降级。
+
+**闭环**：`gate` 硬验收、`stopOnPass`、`maxIterations`、TTL、错误指纹熔断、三层重试（步骤 / 整轮 / 手动 `--from`）。
+
+**隔离**：`workspace: worktree`（稳定分支名、`onPass: keep|discard|pr|merge`、`gh` 缺失保留现场）、`session: new|inherit|named|reuse`（`inherit` 仅 opencode）。
+
+**治理**：grants（shell/network 白名单）、预算（job/repo/global）、连续失败熔断、DLQ、通知治理（去重/免打扰/升级/ACK 提醒/digest）、存储即脱敏。
+
+**协议面（V2）**：MCP stdio（换行 JSON-RPC，5 工具，`isError`）；A2A 子集（agent card、`message/send` 幂等、`tasks/get|cancel`、`a2aLimitPerHour`）。
 
 ## 包
 
 | 包 | 说明 |
 | --- | --- |
-| `packages/core` | 规格校验、cron(时区/DST)、preGate、pipeline、runners、gate/guards、store、engine、scheduler、通知治理、worktree |
-| `packages/daemon` | `pulsed`：控制面 API（127.0.0.1 + token）、心跳、事件、面板 |
-| `packages/cli` | `pulse` 命令行（含 daemon / hook / 模板 / 导入导出） |
+| `packages/core` | 规格校验、cron/时区、preGate、pipeline、runners、gate/guards、store、engine、scheduler、通知治理、worktree、tool-api |
+| `packages/daemon` | `pulsed` 控制面（127.0.0.1 + token）、心跳/对账、事件、面板、`/stats`、A2A |
+| `packages/cli` | `pulse` 命令行（任务/守护/hook/模板/导入导出/维护/stats/mcp） |
 | `packages/adapter-oc` | OpenCode 薄壳：`/loop`、`/pulse`、5 个 Agent 工具 |
+| `packages/drivers` | `RunnerDriver` + 能力降级 + `buildDriverForJob`（V2） |
+| `packages/mcp-server` | MCP stdio 服务（V2） |
 
-## 状态
+## 架构要点
 
-已实现 v1.4.0：内核闭环、时区/DST、整轮重试、用量报表、常驻 `pulsed` 控制面、心跳与对账、事件（fs 轮询兜底 / webhook / hook）、通知治理（去重/免打扰/升级/ACK/提醒/digest）、worktree 隔离与回收、并发策略、任务模板与导入导出、只读面板。
+- **三元正交**：触发 × 执行 × 交付；Loop 是「短周期触发 + 门禁步骤」的组合。
+- **单实例内核 + 双向薄适配**：`pulsed` 单进程调度；Inbound（CLI/MCP/A2A/OC 薄壳）与 Outbound（Driver）都只是适配层。
+- **单一真相源**：任务定义 = YAML；运行状态 = SQLite（迁移 v1–v6）；YAML 删除按 `source_path` 作用域对账。
+- **失败诚实**：任何失败/超时/中断只记 `failed|timeout|canceled|skipped`，不伪造成功。
 
-未实现（依赖阻塞）：多宿主 Driver、MCP / A2A、`onPass=merge/pr`、`mcp` 事件源。
-## V2 预览（分支 V2）
+## 安全
 
-```bash
-pulse mcp                      # stdio MCP 服务（需 daemon 运行）
-PULSE_DAEMON_URL=http://127.0.0.1:8787 PULSE_TOKEN=... pulse mcp
+- 控制面只绑 `127.0.0.1`，token（`PULSE_HOME/token`）恒定时间比较；A2A agent card 环回免 token。
+- `a2a=true` 必须显式 grants 白名单；MCP/A2A 调用经 daemon 同一护栏。
+- 日志/通知/steps/artifacts/导入导出全链路脱敏；`--raw` 拒绝写入 git 工作树。
+
+## 工程
+
+- CI（`.github/workflows/ci.yml`）：bun 1.4.5 → `check:encoding` → `typecheck` → `test`。
+- 编码门禁：`bun run check:encoding`（BOM 硬错 / 混合行尾）。
+- 迁移：`schema_migrations` v1–v6（jobs/runs/steps/kv/leases → notifications → runs.slot → notifications.summary → jobs.paused_reason → a2a_tasks）。
+
+## 文档
+
+```text
+docs/
+├── OpenCode-Pulse-产品设计方案-v3.1.md   # 总纲
+├── adr/                                  # ADR13/14/15 等
+├── 3-开发迭代/
+│   ├── 任务看板.md / 变更记录.md
+│   ├── A-内核/V1/   B-守护与运维/V1/    # 1.x 迭代方案与审核报告
+│   └── V2/                                # 2.x（多宿主/MCP/A2A/CI）
+└── 模板/                                  # 开发方案 / 审核报告模板
 ```
 
-- `onPass: pr | merge` 需 `workspace: worktree`；PR 幂等（同 occurrence 复用分支）；`gh` 缺失时保留现场并记 `failed(config)`。
-- Driver：`opencode` / `dsh` / `generic-cli`，能力不足自动降级并记日志。
-- 稳定 2.0.0 需真实宿主 + 真实 MCP 客户端联调（ADR15），当前为 rc。
-### A2A（v2.1）
+## 许可
 
-```bash
-# 仅暴露 a2a: true 且带 grants 白名单的任务
-curl http://127.0.0.1:8787/.well-known/agent-card.json
-curl -X POST http://127.0.0.1:8787/a2a -H "x-pulse-token: $TOKEN" -H "content-type: application/json" -d '
-{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","messageId":"m-1","metadata":{"jobId":"daily"},"parts":[{"type":"text","text":"run"}]}}}'
-```
-
-`tasks/get` / `tasks/cancel` 用返回的 task id；`messageId` 是幂等键。
-### CI 与运维（v2.2）
-
-- push 到 `master` / `V2` 自动跑：`check:encoding` → `typecheck` → `test`（bun 1.4.5）
-- `pulse stats`：daemon 在线读 `/stats`，离线读本地只读库（`degradedWatchers=null`）
-- A2A 任务可用 `a2aLimitPerHour`（默认 30）限流，超限返回 `-32005`
+MIT，见 `LICENSE`。
