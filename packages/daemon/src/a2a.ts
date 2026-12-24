@@ -73,7 +73,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.3.1",
+    version: "2.3.2",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -115,7 +115,7 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
     if (job.a2a !== true) return rpcError(id, -32004, `Job not exposed via A2A: ${jobId}`);
     if (!job.enabled) return rpcError(id, -32004, `Job disabled: ${jobId}`);
 
-    const existing = ctx.store.findA2aTaskByMessageId(messageId);
+    const existing = ctx.store.findA2aTaskByMessageId(job.id, messageId);
     if (existing) return rpcResult(id, taskView(ctx.store, existing.id));
 
     const limit = job.a2aLimitPerHour ?? 30;
@@ -160,7 +160,7 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
     const now = ctx.now();
     ctx.store.createA2aTask({
       id: taskId,
-      messageId,
+      messageId: `${job.id}|${messageId}`,
       jobId: job.id,
       occurrenceId,
       state: "working",

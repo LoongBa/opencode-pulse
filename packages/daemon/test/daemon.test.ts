@@ -501,6 +501,36 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
     }
   });
 
+  test("不同 job 使用同一 messageId 互不冲突（V-01）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const a = a2aJob("dup-a", true, "echo a");
+    const b = a2aJob("dup-b", true, "echo b");
+    if (a.job) saveJobFile(join(home, "jobs"), a.job);
+    if (b.job) saveJobFile(join(home, "jobs"), b.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const send = async (jobId: string, rpcId: number) =>
+        rpc(handle.baseUrl, token, {
+          jsonrpc: "2.0",
+          id: rpcId,
+          method: "message/send",
+          params: { message: { role: "user", messageId: "same-id", metadata: { jobId }, parts: [{ type: "text", text: "go" }] } },
+        });
+      const first = await send("dup-a", 1);
+      const second = await send("dup-b", 2);
+      const idA = (first.result as { id?: string } | undefined)?.id ?? "";
+      const idB = (second.result as { id?: string } | undefined)?.id ?? "";
+      expect(idA).toContain("dup-a:");
+      expect(idB).toContain("dup-b:");
+      expect(idA).not.toBe(idB);
+      const replayA = await send("dup-a", 3);
+      expect((replayA.result as { id?: string } | undefined)?.id).toBe(idA);
+    } finally {
+      await handle.stop();
+    }
+  });
+
   test("message/send 异步完成，artifact 含摘要；同 messageId 幂等", async () => {
     const home = tempHome();
     const token = "a2a-token-1234567890";

@@ -710,7 +710,7 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
       const doctorStats = db.statsSnapshot(now);
       process.stdout.write(`A2A 任务：${doctorStats.a2aTasks}（working ${doctorStats.a2aWorking}）· 未 ACK 告警：${doctorStats.unackedCritical}\n`);
       const allRuns = db.listRecentRuns(200);
-      const stale = allRuns.filter((run) => run.status === "running" && run.startedAt < now - 10 * 60_000).length;
+      const stale = db.countStaleRuns(now - 10 * 60_000);
       if (stale > 0) {
         problems += 1;
         process.stdout.write(`  [ERR] 存在 ${stale} 条超过 10 分钟未收口的 running run（重启对账会标记为 interrupted）\n`);

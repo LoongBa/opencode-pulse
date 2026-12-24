@@ -893,11 +893,23 @@ export class Store {
     return row ?? null;
   }
 
-  findA2aTaskByMessageId(messageId: string): ReturnType<Store["getA2aTask"]> {
-    const row = this.db.query("SELECT id FROM a2a_tasks WHERE message_id = ?").get(messageId) as
+  findA2aTaskByMessageId(jobId: string, messageId: string): ReturnType<Store["getA2aTask"]> {
+    const scoped = `${jobId}|${messageId}`;
+    const row = this.db.query("SELECT id FROM a2a_tasks WHERE message_id = ?").get(scoped) as
       | { id: string }
       | null;
-    return row ? this.getA2aTask(row.id) : null;
+    if (row) return this.getA2aTask(row.id);
+    const legacy = this.db.query("SELECT id FROM a2a_tasks WHERE message_id = ?").get(messageId) as
+      | { id: string }
+      | null;
+    return legacy ? this.getA2aTask(legacy.id) : null;
+  }
+
+  countStaleRuns(cutoff: number): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS total FROM runs WHERE status IN ('running','queued') AND started_at < ?")
+      .get(cutoff) as { total: number } | null;
+    return row?.total ?? 0;
   }
 
   cancelRunsByOccurrence(jobId: string, occurrenceId: string, now: number): number {
@@ -1033,6 +1045,7 @@ export class Store {
     runs24hByStatus: Record<string, number>;
     unackedCritical: number;
     todayTokens: number;
+    tokens24h: number;
     notificationsTotal: number;
     runsTotal: number;
     a2aTasks: number;
@@ -1097,6 +1110,7 @@ export class Store {
       runs24hByStatus,
       unackedCritical,
       todayTokens,
+      tokens24h: todayTokens,
       notificationsTotal,
       runsTotal,
       a2aTasks,
