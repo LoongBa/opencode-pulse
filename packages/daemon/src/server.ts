@@ -360,7 +360,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.1.0",
+          version: "2.2.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -505,6 +505,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const since = now() - (Number.isFinite(days) && days > 0 ? days : 7) * 86_400_000;
         const rows = by === "day" ? store.usageByDay(since) : store.usageByJob(since);
         return json({ ok: true, by, rows });
+      }
+      if (pathname === "/stats" && req.method === "GET") {
+        return json({
+          ok: true,
+          ...store.statsSnapshot(now()),
+          degradedWatchers: [...watchers.values()].filter((entry) => entry.degraded).length,
+          heartbeatAgeSec: (() => {
+            const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+            return heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null;
+          })(),
+        });
       }
       if (pathname === "/notifications" && req.method === "GET") {
         return json({ ok: true, notifications: store.listNotifications(50) });

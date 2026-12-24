@@ -240,9 +240,13 @@ export class Store {
   private readonly db: Database;
   private readonly clock: () => number;
 
-  constructor(path: string, options: { now?: () => number } = {}) {
+  constructor(path: string, options: { now?: () => number; readonly?: boolean } = {}) {
     this.clock = options.now ?? (() => Date.now());
-    this.db = new Database(path, { create: true });
+    this.db = new Database(path, { create: options.readonly !== true, readonly: options.readonly === true });
+    if (options.readonly === true) {
+      this.db.exec("PRAGMA busy_timeout = 3000;");
+      return;
+    }
     this.db.exec("PRAGMA journal_mode = WAL;");
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA busy_timeout = 3000;");
@@ -895,6 +899,72 @@ export class Store {
       )
       .run(now, jobId, occurrenceId);
     return Number(result.changes ?? 0);
+  }
+
+  bumpA2aWindow(jobId: string, windowStart: number, limit: number): { allowed: boolean; count: number; resetAt: number } {
+    const key = `a2a_rate:${jobId}`;
+    const resetAt = windowStart + 3_600_000;
+    let count = 0;
+    this.db.transaction(() => {
+      const row = this.db.query("SELECT value FROM kv_state WHERE key = ?").get(key) as { value: string } | null;
+      let windowValue = 0;
+      if (row) {
+        try {
+          const parsed = JSON.parse(row.value) as { w?: number; c?: number };
+          windowValue = Number(parsed.w ?? 0);
+          count = windowValue === windowStart ? Number(parsed.c ?? 0) : 0;
+        } catch {
+          count = 0;
+        }
+      }
+      count += 1;
+      this.db
+        .query(
+          `INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+        )
+        .run(key, JSON.stringify({ w: windowStart, c: count }), this.clock());
+    })();
+    return { allowed: count <= limit, count, resetAt };
+  }
+
+  statsSnapshot(now: number): {
+    jobsByStatus: Record<string, number>;
+    runs24hByStatus: Record<string, number>;
+    unackedCritical: number;
+    todayTokens: number;
+    notificationsTotal: number;
+    runsTotal: number;
+  } {
+    const jobRows = this.db.query("SELECT status, COUNT(*) AS total FROM jobs GROUP BY status").all() as Array<{
+      status: string;
+      total: number;
+    }>;
+    const jobsByStatus: Record<string, number> = {};
+    for (const row of jobRows) jobsByStatus[row.status] = row.total;
+    const runRows = this.db
+      .query("SELECT status, COUNT(*) AS total FROM runs WHERE started_at >= ? GROUP BY status")
+      .all(now - 86_400_000) as Array<{ status: string; total: number }>;
+    const runs24hByStatus: Record<string, number> = {};
+    for (const row of runRows) runs24hByStatus[row.status] = row.total;
+    const unacked = this.db
+      .query(
+        "SELECT COUNT(*) AS total FROM notifications WHERE severity = 'critical' AND ack_at IS NULL AND suppressed = 0 AND delivery_state = 'delivered'",
+      )
+      .get() as { total: number } | null;
+    const todayTokens = this.db
+      .query("SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS total FROM runs WHERE started_at >= ?")
+      .get(now - 24 * 3_600_000) as { total: number } | null;
+    const notifications = this.db.query("SELECT COUNT(*) AS total FROM notifications").get() as { total: number } | null;
+    const runsTotal = this.db.query("SELECT COUNT(*) AS total FROM runs").get() as { total: number } | null;
+    return {
+      jobsByStatus,
+      runs24hByStatus,
+      unackedCritical: unacked?.total ?? 0,
+      todayTokens: todayTokens?.total ?? 0,
+      notificationsTotal: notifications?.total ?? 0,
+      runsTotal: runsTotal?.total ?? 0,
+    };
   }
 
   hasAnyActiveRuns(): boolean {

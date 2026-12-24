@@ -330,6 +330,10 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   const overlap = asString(triggerRaw?.overlap) ?? "skip";
   const workspaceRaw = asString(input.workspace) ?? "repo";
   const a2aEnabled = asBoolean(input.a2a) ?? false;
+  const a2aLimitPerHour = asNumber(input.a2aLimitPerHour);
+  if (a2aLimitPerHour !== undefined && (!Number.isInteger(a2aLimitPerHour) || a2aLimitPerHour < 1 || a2aLimitPerHour > 600)) {
+    errors.push("a2aLimitPerHour 必须是 1-600 的整数");
+  }
   if (a2aEnabled) {
     const shellRules = isRecord(input.grants) && Array.isArray(input.grants.shell) ? input.grants.shell.length : 0;
     const networkRules = isRecord(input.grants) && Array.isArray(input.grants.network) ? input.grants.network.length : 0;
@@ -513,6 +517,7 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     driver: driverRaw as "opencode" | "dsh" | "generic-cli",
     driverCommand,
     a2a: a2aEnabled,
+    a2aLimitPerHour,
     trigger: {
       kind: kind as TriggerKind,
       cron: cronExpr,

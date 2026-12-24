@@ -151,6 +151,7 @@ export interface PulseJob {
   driver?: "opencode" | "dsh" | "generic-cli";
   driverCommand?: string[];
   a2a?: boolean;
+  a2aLimitPerHour?: number;
   trigger: TriggerSpec;
   preGate?: PreGateSpec;
   pipeline: StepSpec[];

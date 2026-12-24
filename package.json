@@ -1,6 +1,6 @@
 {
   "name": "opencode-pulse",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -8,6 +8,7 @@
   ],
   "scripts": {
     "test": "bun test",
+    "check:encoding": "bun scripts/check-encoding.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pulse": "bun packages/cli/src/main.ts"
   },

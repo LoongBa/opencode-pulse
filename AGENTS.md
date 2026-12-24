@@ -50,6 +50,7 @@
 ## 5. 文档编码纪律
 
 - 全部文件 UTF-8 **without BOM**，换行 **LF**（`.ps1` 同样无 BOM）
+- 门禁命令：`bun run check:encoding`（`scripts/check-encoding.ts`，CI 同款，单一权威）
 - 批量改写先探测换行/BOM，写回沿用原格式；改完自查 diff 无整文件伪变更
 - 不使用 emoji 装饰文档（除非用户明确要求）
 

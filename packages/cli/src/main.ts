@@ -152,6 +152,7 @@ function usage(): void {
       "  import <dir>                        导入任务（同名跳过）",
       "  notifications [unacked] [--limit N] [--ack <id>]  通知列表 / ACK",
       "  maintenance [--vacuum] [--days 30]  清理过期 runs/通知，可选 VACUUM",
+      "  stats                               运行概览（daemon 或本地只读库）",
       "  mcp                                 以 stdio 运行 MCP 服务（需 daemon 已启动）",
       "  run <job-id> [--dry]                立即执行（--dry 不执行副作用）",
       "  logs <job-id> [limit]               运行历史与步骤",
@@ -357,6 +358,36 @@ async function cmdMaintenance(rest: string[], store: Store, now: number): Promis
     return 0;
   } finally {
     store.releaseLease("maintenance", holder);
+  }
+}
+
+async function cmdStats(): Promise<number> {
+  const port = process.env.PULSE_PORT ?? "8787";
+  try {
+    const token = loadOrCreateToken(HOME);
+    const response = await fetch(`http://127.0.0.1:${port}/stats`, {
+      headers: { "x-pulse-token": token },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (response.ok) {
+      const body = (await response.json()) as Record<string, unknown>;
+      process.stdout.write(`${JSON.stringify({ source: "daemon", ...body }, null, 2)}\n`);
+      return 0;
+    }
+  } catch {
+    void 0;
+  }
+  const db = openReadonlyStore();
+  if (!db) {
+    process.stderr.write("daemon 未运行且本地无数据库\n");
+    return 3;
+  }
+  try {
+    const snapshot = db.statsSnapshot(Date.now());
+    process.stdout.write(`${JSON.stringify({ source: "local", ...snapshot, degradedWatchers: null }, null, 2)}\n`);
+    return 0;
+  } finally {
+    db.close();
   }
 }
 
@@ -576,6 +607,15 @@ async function cmdUsage(store: Store, by: string, days: number, options: { zone?
   return 0;
 }
 
+function openReadonlyStore(): Store | null {
+  if (!existsSync(DB_PATH)) return null;
+  try {
+    return new Store(DB_PATH, { readonly: true });
+  } catch {
+    return null;
+  }
+}
+
 function resolveBinary(bin: string): string | null {
   const found = Bun.which(bin);
   if (found) return found;
@@ -629,18 +669,14 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
     process.stdout.write("  [WARN] 未检测到 git，git 相关任务不可用\n");
   }
 
-  let db: Database | null = null;
-  if (existsSync(DB_PATH)) {
-    try {
-      db = new Database(DB_PATH, { readonly: true });
-    } catch {
-      process.stdout.write("  [WARN] 无法以只读方式打开数据库，跳过运行态检查\n");
-    }
+  const db = openReadonlyStore();
+  if (!db) {
+    process.stdout.write("  [WARN] 无法以只读方式打开数据库，跳过运行态检查\n");
   }
   if (db) {
     try {
       const scoped = [REPO_JOBS_DIR, JOBS_DIR];
-      const zombieRows = db.query("SELECT id, source_path FROM jobs").all() as Array<{ id: string; source_path: string | null }>;
+      const zombieRows = db.listJobRows().map((row) => ({ id: row.id, source_path: row.source_path }));
       const inScope = (path: string): boolean => {
         const normalized = path.replace(/\\/g, "/");
         return scoped.some((dir) => normalized.startsWith(`${dir.replace(/\\/g, "/").replace(/\/$/, "")}/`));
@@ -659,35 +695,28 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
       if (Number.isFinite(warnMb) && warnMb > 0 && dbSize > warnMb * 1024 * 1024) {
         process.stdout.write(`  [WARN] 数据库超过 ${warnMb}MB，建议执行 pulse maintenance --vacuum（需先停止 daemon）\n`);
       }
-      const heartbeat = db.query("SELECT value FROM kv_state WHERE key = 'heartbeat_at'").get() as
-        | { value: string }
-        | null;
-      const tick = db.query("SELECT value FROM kv_state WHERE key = 'tick_at'").get() as { value: string } | null;
+      const heartbeat = { value: db.kvGet("heartbeat_at") ?? undefined };
+      const tick = { value: db.kvGet("tick_at") ?? undefined };
       const ageOf = (value: string | undefined): string => {
         if (!value) return "无";
         return `${Math.round((now - Number(value)) / 1000)}s 前`;
       };
       process.stdout.write(`心跳：${ageOf(heartbeat?.value)} · 调度：${ageOf(tick?.value)}\n`);
-      const stale = db
-        .query(
-          "SELECT COUNT(*) AS total FROM runs WHERE status IN ('running','queued') AND started_at < ?",
-        )
-        .get(now - 10 * 60_000) as { total: number } | null;
-      if ((stale?.total ?? 0) > 0) {
+      const allRuns = db.listRecentRuns(200);
+      const stale = allRuns.filter((run) => run.status === "running" && run.startedAt < now - 10 * 60_000).length;
+      if (stale > 0) {
         problems += 1;
-        process.stdout.write(`  [ERR] 存在 ${stale?.total} 条超过 10 分钟未收口的 running run（重启对账会标记为 interrupted）\n`);
+        process.stdout.write(`  [ERR] 存在 ${stale} 条超过 10 分钟未收口的 running run（重启对账会标记为 interrupted）\n`);
       }
-      const paused = db
-        .query("SELECT id, paused_reason FROM jobs WHERE status = 'paused'")
-        .all() as Array<{ id: string; paused_reason: string | null }>;
-      for (const row of paused) {
-        process.stdout.write(`  [INFO] ${row.id} 已暂停：${row.paused_reason ?? "未记录原因"}\n`);
+      for (const row of db.listJobRows()) {
+        if (row.status === "paused") {
+          process.stdout.write(`  [INFO] ${row.id} 已暂停：${row.paused_reason ?? "未记录原因"}\n`);
+        }
       }
-      const rows = db.query("SELECT job_id, MAX(started_at) AS last FROM runs GROUP BY job_id").all() as Array<{
-        job_id: string;
-        last: number;
-      }>;
-      const lastByJob = new Map(rows.map((row) => [row.job_id, row.last]));
+      const lastByJob = new Map<string, number>();
+      for (const run of allRuns) {
+        if (!lastByJob.has(run.jobId)) lastByJob.set(run.jobId, run.startedAt);
+      }
       for (const job of jobs) {
         if (!job.guard.expectRunWithin) continue;
         const last = lastByJob.get(job.id);
@@ -848,6 +877,9 @@ async function main(argv: string[]): Promise<number> {
         return await cmdNotifications(rest, store);
       case "maintenance":
         return await cmdMaintenance(rest, store, now);
+      case "stats":
+        store.close();
+        return await cmdStats();
       case "mcp": {
         const entry = fileURLToPath(new URL("../../mcp-server/src/main.ts", import.meta.url));
         const proc = Bun.spawn({

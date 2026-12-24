@@ -5,14 +5,15 @@
 - 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`
 - 开发纪律：`AGENTS.md`（方案 → 独立评审 → 编码 → 独立复核 → 审核报告）
 - 当前迭代：`docs/3-开发迭代/任务看板.md`
-- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.1.0`）
+- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.2.0`）
 
 ## 快速开始
 
 ```bash
 bun install
-bun test            # 213 tests
+bun test            # 214 tests
 bun run typecheck   # tsc --noEmit
+bun run check:encoding
 ```
 
 ```bash
@@ -86,3 +87,8 @@ curl -X POST http://127.0.0.1:8787/a2a -H "x-pulse-token: $TOKEN" -H "content-ty
 ```
 
 `tasks/get` / `tasks/cancel` 用返回的 task id；`messageId` 是幂等键。
+### CI 与运维（v2.2）
+
+- push 到 `master` / `V2` 自动跑：`check:encoding` → `typecheck` → `test`（bun 1.4.5）
+- `pulse stats`：daemon 在线读 `/stats`，离线读本地只读库（`degradedWatchers=null`）
+- A2A 任务可用 `a2aLimitPerHour`（默认 30）限流，超限返回 `-32005`

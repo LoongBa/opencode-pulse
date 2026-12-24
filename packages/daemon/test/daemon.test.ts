@@ -444,7 +444,15 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
       });
       const taskId = String((sent.result as { id?: string } | undefined)?.id ?? "");
       expect(taskId).toContain("a2a-job:");
-      await Bun.sleep(150);
+      const waitState = async (state: string): Promise<void> => {
+        for (let i = 0; i < 40; i++) {
+          const poll = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 99, method: "tasks/get", params: { id: taskId } });
+          if ((poll.result as { status?: { state?: string } } | undefined)?.status?.state === state) return;
+          await Bun.sleep(50);
+        }
+        throw new Error(`task did not reach ${state}`);
+      };
+      await waitState("completed");
       const got = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 2, method: "tasks/get", params: { id: taskId } });
       const task = got.result as { status?: { state?: string }; artifacts?: Array<{ parts: Array<{ text: string }> }> } | undefined;
       expect(task?.status?.state).toBe("completed");
@@ -466,6 +474,52 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
     }
   });
 
+  test("a2aLimitPerHour 生效且幂等重放不计数", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const limited = validateJob({
+      specVersion: 1,
+      id: "limited-job",
+      name: "limited-job",
+      a2a: true,
+      a2aLimitPerHour: 1,
+      grants: { shell: [{ command: "echo *" }] },
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo ok", timeoutSec: 10 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    expect(limited.ok).toBe(true);
+    if (limited.job) saveJobFile(join(home, "jobs"), limited.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const first = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "lim-1", metadata: { jobId: "limited-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect((first.result as { id?: string } | undefined)?.id).toBeTruthy();
+      const replay = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "lim-1", metadata: { jobId: "limited-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect((replay.result as { id?: string } | undefined)?.id).toBe((first.result as { id?: string } | undefined)?.id);
+      const second = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "lim-2", metadata: { jobId: "limited-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect(second.error?.code).toBe(-32005);
+    } finally {
+      await handle.stop();
+    }
+  });
+
   test("tasks/cancel 对运行中任务生效并落 canceled（R-03）", async () => {
     const home = tempHome();
     const token = "a2a-token-1234567890";
@@ -482,7 +536,12 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
       const taskId = String((sent.result as { id?: string } | undefined)?.id ?? "");
       const canceled = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: taskId } });
       expect((canceled.result as { status?: { state?: string } } | undefined)?.status?.state).toBe("canceled");
-      await Bun.sleep(200);
+      for (let i = 0; i < 40; i++) {
+        const poll = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 98, method: "tasks/get", params: { id: taskId } });
+        const state = (poll.result as { status?: { state?: string } } | undefined)?.status?.state;
+        if (state === "canceled") break;
+        await Bun.sleep(50);
+      }
       const got = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 3, method: "tasks/get", params: { id: taskId } });
       expect((got.result as { status?: { state?: string } } | undefined)?.status?.state).toBe("canceled");
     } finally {
