@@ -137,6 +137,8 @@ describe("v2 daemon 控制面", () => {
     const file = saveJobFile(join(home, "jobs"), job);
     const handle = await startDaemon({ home, port: 0, tokenOverride: "delete-token-1234567890", tickMs: 10_000_000, log: () => {} });
     try {
+      handle.store.upsertExposure({ jobId: "daemon-job", capability: "daemon-job", now: Date.now() });
+      expect(handle.store.listExposures().length).toBe(1);
       const response = await fetch(`${handle.baseUrl}/jobs/daemon-job`, {
         method: "DELETE",
         headers: { "x-pulse-token": "delete-token-1234567890" },
@@ -146,6 +148,7 @@ describe("v2 daemon 控制面", () => {
       expect(body.ok).toBe(true);
       expect(body.deleted[0]).toBe(file);
       expect(await Bun.file(file).exists()).toBe(false);
+      expect(handle.store.listExposures().length).toBe(0);
       await handle.tickOnce();
       expect(handle.store.getJobRow("daemon-job")).toBeNull();
     } finally {

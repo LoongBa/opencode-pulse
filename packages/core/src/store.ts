@@ -1000,6 +1000,20 @@ export class Store {
     );
   }
 
+  failStaleA2aTasks(now: number): number {
+    const result = this.db
+      .query(
+        `UPDATE a2a_tasks SET state = 'failed', summary = COALESCE(summary, 'interrupted'), updated_at = ?
+         WHERE state = 'working'`,
+      )
+      .run(now);
+    return Number(result.changes ?? 0);
+  }
+
+  deleteExposure(jobId: string): void {
+    this.db.query("DELETE FROM exposures WHERE job_id = ?").run(jobId);
+  }
+
   pruneA2aTasks(now: number, retentionMs: number, activeIds: string[] = []): number {
     const cutoff = now - retentionMs;
     const rows = this.db
@@ -1024,43 +1038,71 @@ export class Store {
     a2aTasks: number;
     a2aWorking: number;
   } {
-    const jobRows = this.db.query("SELECT status, COUNT(*) AS total FROM jobs GROUP BY status").all() as Array<{
-      status: string;
-      total: number;
-    }>;
-    const jobsByStatus: Record<string, number> = {};
-    for (const row of jobRows) jobsByStatus[row.status] = row.total;
-    const runRows = this.db
-      .query("SELECT status, COUNT(*) AS total FROM runs WHERE started_at >= ? GROUP BY status")
-      .all(now - 86_400_000) as Array<{ status: string; total: number }>;
-    const runs24hByStatus: Record<string, number> = {};
-    for (const row of runRows) runs24hByStatus[row.status] = row.total;
-    const unacked = this.db
-      .query(
-        "SELECT COUNT(*) AS total FROM notifications WHERE severity = 'critical' AND ack_at IS NULL AND suppressed = 0 AND delivery_state = 'delivered'",
-      )
-      .get() as { total: number } | null;
-    const todayTokens = this.db
-      .query("SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS total FROM runs WHERE started_at >= ?")
-      .get(now - 24 * 3_600_000) as { total: number } | null;
-    const notifications = this.db.query("SELECT COUNT(*) AS total FROM notifications").get() as { total: number } | null;
-    const runsTotal = this.db.query("SELECT COUNT(*) AS total FROM runs").get() as { total: number } | null;
-    const a2aTasks = this.db.query("SELECT COUNT(*) AS total FROM a2a_tasks").get() as { total: number } | null;
-    const a2aWorking = this.db
-      .query("SELECT COUNT(*) AS total FROM a2a_tasks WHERE state = 'working'")
-      .get() as { total: number } | null;
+    const safe = <T>(query: () => T, fallback: T): T => {
+      try {
+        return query();
+      } catch {
+        return fallback;
+      }
+    };
+    const groupCounts = (sql: string, arg?: number): Record<string, number> =>
+      safe(() => {
+        const rows = (arg === undefined ? this.db.query(sql).all() : this.db.query(sql).all(arg)) as Array<{
+          status: string;
+          total: number;
+        }>;
+        const out: Record<string, number> = {};
+        for (const row of rows) out[row.status] = row.total;
+        return out;
+      }, {});
+    const jobsByStatus = groupCounts("SELECT status, COUNT(*) AS total FROM jobs GROUP BY status");
+    const runs24hByStatus = groupCounts(
+      "SELECT status, COUNT(*) AS total FROM runs WHERE started_at >= ? GROUP BY status",
+      now - 86_400_000,
+    );
+    const unackedCritical = safe(() => {
+      const row = this.db
+        .query(
+          "SELECT COUNT(*) AS total FROM notifications WHERE severity = 'critical' AND ack_at IS NULL AND suppressed = 0 AND delivery_state = 'delivered'",
+        )
+        .get() as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
+    const todayTokens = safe(() => {
+      const row = this.db
+        .query("SELECT COALESCE(SUM(tokens_in + tokens_out), 0) AS total FROM runs WHERE started_at >= ?")
+        .get(now - 86_400_000) as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
+    const notificationsTotal = safe(() => {
+      const row = this.db.query("SELECT COUNT(*) AS total FROM notifications").get() as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
+    const runsTotal = safe(() => {
+      const row = this.db.query("SELECT COUNT(*) AS total FROM runs").get() as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
+    const a2aTasks = safe(() => {
+      const row = this.db.query("SELECT COUNT(*) AS total FROM a2a_tasks").get() as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
+    const a2aWorking = safe(() => {
+      const row = this.db
+        .query("SELECT COUNT(*) AS total FROM a2a_tasks WHERE state = 'working'")
+        .get() as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
     return {
       jobsByStatus,
       runs24hByStatus,
-      unackedCritical: unacked?.total ?? 0,
-      todayTokens: todayTokens?.total ?? 0,
-      notificationsTotal: notifications?.total ?? 0,
-      runsTotal: runsTotal?.total ?? 0,
-      a2aTasks: a2aTasks?.total ?? 0,
-      a2aWorking: a2aWorking?.total ?? 0,
+      unackedCritical,
+      todayTokens,
+      notificationsTotal,
+      runsTotal,
+      a2aTasks,
+      a2aWorking,
     };
   }
-
   hasAnyActiveRuns(): boolean {
     const row = this.db
       .query("SELECT 1 AS hit FROM runs WHERE status IN ('running','queued') LIMIT 1")

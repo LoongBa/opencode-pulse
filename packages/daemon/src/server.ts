@@ -220,6 +220,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   syncJobs(initialJobs);
   const reconciled = store.failStaleRuns(now() - 10 * 60_000, now());
   if (reconciled > 0) log("warn", "startup.reconciled", { runs: reconciled });
+  const staleTasks = store.failStaleA2aTasks(now());
+  if (staleTasks > 0) log("warn", "startup.a2a_reconciled", { tasks: staleTasks });
 
   const scheduler = new Scheduler({ store, deps, jobs: initialJobs, tickMs: options.tickMs ?? 30_000 });
   const a2aControllers = new Map<string, AbortController>();
@@ -362,7 +364,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.3.0",
+          version: "2.3.1",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -446,6 +448,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           }
           if (existsSync(sourcePath)) rmSync(sourcePath, { force: true });
           store.removeJob(id);
+          store.deleteExposure(id);
           return json({ ok: true, deleted: [sourcePath] });
         }
       }
