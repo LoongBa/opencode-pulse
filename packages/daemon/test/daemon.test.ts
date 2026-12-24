@@ -647,6 +647,29 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
   });
 });
 
+describe("v2.3.4 /status 与 /stats 口径一致", () => {
+  test("summary 与 stats 的计数相同，且 stats 含 exposuresTotal", async () => {
+    const home = tempHome();
+    const token = "stats-token-1234567890";
+    const job = sampleJob();
+    saveJobFile(join(home, "jobs"), job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      handle.store.upsertExposure({ jobId: "daemon-job", capability: "daemon-job", now: Date.now() });
+      const status = await fetch(`${handle.baseUrl}/status`, { headers: { "x-pulse-token": token } });
+      const statusBody = (await status.json()) as { summary?: Record<string, unknown> };
+      const stats = await fetch(`${handle.baseUrl}/stats`, { headers: { "x-pulse-token": token } });
+      const statsBody = (await stats.json()) as Record<string, unknown>;
+      expect(statsBody.exposuresTotal).toBe(1);
+      expect(statusBody.summary?.a2aTasks).toBe(statsBody.a2aTasks);
+      expect(statusBody.summary?.exposuresTotal).toBe(statsBody.exposuresTotal);
+      expect(statusBody.summary?.runsTotal).toBe(statsBody.runsTotal);
+    } finally {
+      await handle.stop();
+    }
+  });
+});
+
 describe("v1.3 面板增强（L-05）", () => {
   test("包含最近运行与未 ACK，转义 HTML，不渲染 webhook 真值", () => {
     const home = tempHome();

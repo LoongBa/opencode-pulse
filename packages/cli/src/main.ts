@@ -708,7 +708,9 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
       };
       process.stdout.write(`心跳：${ageOf(heartbeat?.value)} · 调度：${ageOf(tick?.value)}\n`);
       const doctorStats = db.statsSnapshot(now);
-      process.stdout.write(`A2A 任务：${doctorStats.a2aTasks}（working ${doctorStats.a2aWorking}）· 未 ACK 告警：${doctorStats.unackedCritical}\n`);
+      process.stdout.write(
+        `A2A 任务：${doctorStats.a2aTasks}（working ${doctorStats.a2aWorking}）· 暴露技能：${doctorStats.exposuresTotal} · 未 ACK 告警：${doctorStats.unackedCritical}\n`,
+      );
       const allRuns = db.listRecentRuns(200);
       const stale = db.countStaleRuns(now - 10 * 60_000);
       if (stale > 0) {

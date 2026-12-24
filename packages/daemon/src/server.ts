@@ -345,6 +345,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     const candidateHash = createHash("sha256").update(candidate).digest();
     return candidateHash.length === tokenHash.length && timingSafeEqual(candidateHash, tokenHash);
   };
+  const collectStatus = () => {
+    const jobs = loadJobs();
+    const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+    return {
+      jobs,
+      heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
+      degradedWatchers: [...watchers.values()].filter((entry) => entry.degraded).length,
+      stats: store.statsSnapshot(now()),
+    };
+  };
+
   const authorized = (req: Request): boolean => {
     const direct = req.headers.get("x-pulse-token");
     if (direct && matches(direct)) return true;
@@ -364,7 +375,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.3.3",
+          version: "2.3.4",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -389,13 +400,13 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         });
       }
       if (pathname === "/status" && req.method === "GET") {
-        const jobs = loadJobs();
-        const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
+        const snapshot = collectStatus();
         return json({
           ok: true,
-          heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
-          degradedWatchers: [...watchers.values()].filter((entry) => entry.degraded).length,
-          jobs: jobs.map((job) => {
+          heartbeatAgeSec: snapshot.heartbeatAgeSec,
+          degradedWatchers: snapshot.degradedWatchers,
+          summary: snapshot.stats,
+          jobs: snapshot.jobs.map((job) => {
             const row = store.getJobRow(job.id);
             return {
               id: job.id,
@@ -512,14 +523,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         return json({ ok: true, by, rows });
       }
       if (pathname === "/stats" && req.method === "GET") {
+        const snapshot = collectStatus();
         return json({
           ok: true,
-          ...store.statsSnapshot(now()),
-          degradedWatchers: [...watchers.values()].filter((entry) => entry.degraded).length,
-          heartbeatAgeSec: (() => {
-            const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
-            return heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null;
-          })(),
+          ...snapshot.stats,
+          heartbeatAgeSec: snapshot.heartbeatAgeSec,
+          degradedWatchers: snapshot.degradedWatchers,
         });
       }
       if (pathname === "/notifications" && req.method === "GET") {

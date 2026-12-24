@@ -1070,6 +1070,7 @@ export class Store {
     runsTotal: number;
     a2aTasks: number;
     a2aWorking: number;
+    exposuresTotal: number;
   } {
     const safe = <T>(query: () => T, fallback: T): T => {
       try {
@@ -1125,6 +1126,10 @@ export class Store {
         .get() as { total: number } | null;
       return row?.total ?? 0;
     }, 0);
+    const exposuresTotal = safe(() => {
+      const row = this.db.query("SELECT COUNT(*) AS total FROM exposures").get() as { total: number } | null;
+      return row?.total ?? 0;
+    }, 0);
     return {
       jobsByStatus,
       runs24hByStatus,
@@ -1135,6 +1140,7 @@ export class Store {
       runsTotal,
       a2aTasks,
       a2aWorking,
+      exposuresTotal,
     };
   }
   hasAnyActiveRuns(): boolean {
