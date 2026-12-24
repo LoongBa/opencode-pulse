@@ -285,7 +285,9 @@ export async function executeJob(
         errorMessage: step.errorMessage ? redactKnown(step.errorMessage, spec.secrets) : undefined,
       }));
       const hasGate = job.pipeline.some((step) => step.gate);
-      const gateMissing = !spec.dryRun && hasGate && pipeline.gatePassed !== true;
+      const gateEvaluated = hasGate && pipeline.gatePassed !== null;
+      const gateFailed = !spec.dryRun && gateEvaluated && pipeline.gatePassed === false;
+      const gateMissing = !spec.dryRun && hasGate && pipeline.gatePassed === null;
       const failedStep = safeSteps.find((step) => step.status !== "succeeded" && step.status !== "skipped");
       const failedSpec = failedStep ? job.pipeline.find((step) => step.id === failedStep.stepId) : undefined;
       const failedStepIsGate = failedSpec?.gate === true;
@@ -296,22 +298,24 @@ export async function executeJob(
         ? "skipped"
         : canceled
           ? "canceled"
-          : pipeline.failed || gateMissing || toleratedFailure
+          : pipeline.failed || gateFailed || gateMissing || toleratedFailure
             ? "failed"
             : pipeline.noop
               ? "noop"
               : "succeeded";
       failureClass =
-        failedStepIsGate || gateMissing
+        failedStepIsGate || gateMissing || gateFailed
           ? "gate"
           : pipeline.failed || toleratedFailure
             ? (pipeline.failureClass ?? failureClassOf(pipeline.steps, "environment"))
             : undefined;
       skippedReason = spec.dryRun
         ? "dry_run"
-        : gateMissing
-          ? "gate_not_evaluated"
-          : toleratedFailure
+        : gateFailed
+          ? "gate_failed"
+          : gateMissing
+            ? "gate_not_evaluated"
+            : toleratedFailure
             ? "tolerated_step_failures"
             : undefined;
       gatePassed = pipeline.gatePassed;

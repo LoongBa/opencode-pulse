@@ -129,10 +129,10 @@ export default function register(api: unknown) {
 | **V-04** dry-run | `bun run pulse run hc --dry` | `status=skipped reason=dry_run`；**不落库、不执行副作用**、不写 artifacts | `pulse logs hc 5` 无新 run |
 | **V-05** 真实执行 + 步骤 | 自建 shell 任务（下方 YAML）→ `pulse run` | `succeeded`，两步 `exit=0` | `pulse logs <id>` 显示 `collect/verify` |
 | **V-06** preGate 0 Token | 用 `output_changed` 任务连跑两次 | 第一次 `succeeded`；第二次 `skipped reason=pregate_output_unchanged`，0 token | `pulse logs` 两次记录 + `/stats` 的 tokens 不变 |
-| **V-07** 硬验收 | 把 verify 命令改成必然失败 → `pulse run` | `failed` 且 `verify` 步失败；job 不置 completed | `pulse logs` + `pulse list` 状态 |
+| **V-07** 硬验收 | 把 verify 命令改成必然失败 → `pulse run` | `failed`、`reason=gate_failed`（gate 已执行）；若 gate 被 `when` 跳过则为 `gate_not_evaluated` | `pulse logs` + `pulse list` 状态 |
 | **V-08** 三种重试 | ① 步骤重试（`retry`）② `retry <run> --from verify` ③ `pulse retry --rerun` | ① 同一步多次尝试 ② 只重跑 verify ③ 全量重跑；attempt 递增 | `pulse logs` 的 attempt 与 `resumed` 标记 |
 | **V-09** cron 解释 | `bun run pulse explain "0 12 * * *" --tz Asia/Shanghai` | 输出「12:00」+ 未来 5 次（本地时间） | 终端输出 |
-| **V-10** 时区/DST | `pulse explain "30 2 * * *" --tz America/New_York` | 春季跳变日不出现 02:30（跳过） | 终端输出 |
+| **V-10** 时区/DST | `pulse explain "0 12 * * *" --tz Asia/Shanghai`；DST 语义以单测为准（`cron-tz.test.ts` G-03/G-04） | explain 输出目标时区墙钟 + 未来 5 次；DST 春跳跳过/秋重取早由单测锁定（CLI 不支持指定起始日） | 终端输出 + `bun test` |
 
 `V-05` 用 YAML（存到 repo 的 `.pulse/jobs/` 或 `PULSE_HOME/jobs/` 后 `pulse add`）：
 
@@ -186,7 +186,7 @@ retention: { history: 30d, artifacts: 7d }
 | **V-21** 发起与查询 | `message/send`（`messageId` + `metadata.jobId`）→ `tasks/get` | 首返回 `working`；随后 `completed`，artifact 含 summary | 两次 JSON |
 | **V-22** 拒绝未暴露 | 对 `a2a:false` 任务 `message/send` | `error.code = -32004` | JSON |
 | **V-23** 流式 | `message/stream`（同参数） | `text/event-stream`，先 `working` 后 `completed` 并结束 | `curl -N` 输出 |
-| **V-24** 取消与配额 | 长任务 `tasks/cancel`；连续调用触发 `a2aLimitPerHour` | cancel 后 `canceled` 且不被后台覆盖；超限 `-32005` | JSON |
+| **V-24** 取消与配额 | 长任务 `tasks/cancel`；连续调用触发 `a2aLimitPerHour`（默认 30；小时桶，验证时用全新 `PULSE_HOME` 或调高上限） | cancel 后 `canceled` 且不被后台覆盖；超限 `-32005` | JSON |
 
 ### 宿主与工程
 
@@ -219,4 +219,41 @@ retention: { history: 30d, artifacts: 7d }
 ---
 
 *对应版本：V2 `v2.4.0`（master `v1.4.0` 为稳定线，无 A2A/MCP/Driver）。验收发现的问题请记录「V-ID + 命令 + 实际输出」。*
-> Windows 提示：V-19 的手工管道可用 PowerShell 逐行写入（`@("...","...") | ForEach-Object { $_ } | bun packages/mcp-server/src/main.ts`，确保每条消息一行）；V-16/V-17 的 `cat` 换成 `Get-Content`。
+> Windows 提示：A2A 请求体建议写入文件后 `curl -d "@body.json"`（避免 PowerShell 引号转义）；V-19 的手工管道可用 PowerShell 逐行写入（`@("...","...") | ForEach-Object { $_ } | bun packages/mcp-server/src/main.ts`，确保每条消息一行）；V-16/V-17 的 `cat` 换成 `Get-Content`。
+---
+
+## 六、本地验收结果（V2 `v2.4.0`，2026-12-24）
+
+| 项 | 结果 | 说明 |
+| --- | --- | --- |
+| V-01 安装自检 | 通过 | encoding 154 文件 / tsc 0 error / 234 tests |
+| V-02 doctor | 通过 | 修复了 builtin 命令被当成外部依赖的误报（v2.4.1） |
+| V-03 模板 | 通过 | 5 个模板可列出并创建 |
+| V-04 dry-run | 通过 | `skipped/dry_run`；`pulse logs` 无运行记录 |
+| V-05 shell + 断言 | 通过 | collect/verify 均 exit 0 |
+| V-06 preGate 0 Token | 通过 | 第二次 `skipped/pregate_output_unchanged` |
+| V-07 硬验收 | 通过 | 修复 reason 为 `gate_failed`（此前误标 `gate_not_evaluated`，v2.4.1） |
+| V-08 三种重试 | 通过 | `retry --from verify` 跳过 fix（resumed），attempt=2 |
+| V-09 explain | 通过 | 未来 5 次为本地 12:00 |
+| V-10 DST | 单测通过 | CLI 仅展示未来 5 次；DST 由 G-03/G-04 锁定 |
+| V-11 /health | 通过 | `version=2.4.0`、心跳与 tick 年龄 |
+| V-12 status/stats | 通过 | `summary` 与 `/stats` 计数一致（含 `exposuresTotal`） |
+| V-13 通知/ACK | 通过 | 列表可读、ACK 后从未 ACK 列表消失 |
+| V-14 maintenance | 通过 | VACUUM 后主库 0.85MB→0.13MB |
+| V-15 导入导出 | 通过 | 脱敏导出提示；新 home 导入 5 个任务 |
+| V-16 git hook | 通过 | 标记块安装/移除正确 |
+| V-17 worktree discard | 通过 | 主仓无 `dist.txt`、worktrees 归零、`git status` 干净 |
+| V-18 PR 出口 | 未验 | 需 `gh` + 测试远端仓库（依赖阻塞） |
+| V-19 MCP | 通过 | initialize + tools/list（5 工具） |
+| V-20 Agent Card | 通过 | skills 仅暴露任务 |
+| V-21 send/get | 通过 | working → completed + artifact |
+| V-22 未暴露 | 通过 | `-32004` |
+| V-23 stream | 通过 | working → completed 两帧后结束 |
+| V-24 取消/配额 | 通过 | cancel 后 3s 仍 canceled；超限 `-32005` |
+| V-25 Driver | 单测通过 | `driver=generic-cli` 命令拼装/降级/失败分类由 `drivers.test.ts` + `v2-driver-wiring.test.ts` 覆盖；CLI 实跑需可执行文件 |
+| V-26 OC 薄壳 | 未验 | 需真实 OC 插件契约（ADR15 beta） |
+| V-27 CI | 通过 | GitHub Actions success |
+
+**验收发现并已修复**
+1. `doctor` 把 shell/builtin 内建命令（`echo` 等）误判为缺失外部依赖 → 增加内建命令排除表（v2.4.1）。
+2. `gate` 已执行且失败却标记 `gate_not_evaluated` → 区分 `gate_failed` / `gate_not_evaluated`，并覆盖 `onFail=continue` 不伪造成功（v2.4.1）。

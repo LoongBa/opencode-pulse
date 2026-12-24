@@ -635,16 +635,21 @@ function firstToken(command: string): string | null {
   return match ? match[1] ?? null : null;
 }
 
+const SHELL_BUILTINS = new Set([
+  "echo", "printf", "cd", "pwd", "set", "export", "unset", "source", "alias",
+  "exit", "return", "test", "true", "false", "read", "shift", "trap", "umask", "wait",
+]);
+
 function collectRequiredBinaries(job: PulseJob): string[] {
   const bins = new Set<string>(job.requires ?? []);
   if (job.preGate) {
     const bin = firstToken(job.preGate.command);
-    if (bin) bins.add(bin);
+    if (bin && !SHELL_BUILTINS.has(bin)) bins.add(bin);
   }
   for (const step of job.pipeline) {
     if (step.runner !== "shell" || !step.command) continue;
     const bin = firstToken(step.command);
-    if (bin) bins.add(bin);
+    if (bin && !SHELL_BUILTINS.has(bin)) bins.add(bin);
   }
   return [...bins];
 }
