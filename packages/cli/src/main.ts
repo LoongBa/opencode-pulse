@@ -1,4 +1,4 @@
-import { existsSync, statSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
@@ -345,6 +345,14 @@ async function cmdMaintenance(rest: string[], store: Store, now: number): Promis
     syncExposures(store, jobs, now);
     let vacuumed = "未执行";
     if (vacuum) {
+      const port = process.env.PULSE_PORT ?? "8787";
+      const daemonAlive = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(800) })
+        .then((response) => response.ok)
+        .catch(() => false);
+      if (daemonAlive) {
+        process.stderr.write("daemon 正在运行，请先 pulse daemon stop 再执行 --vacuum\n");
+        return 3;
+      }
       if (store.hasAnyActiveRuns()) {
         process.stderr.write("仍有运行中的任务，拒绝 VACUUM（请先停止 daemon 或等待完成）\n");
         return 3;
@@ -506,7 +514,7 @@ async function cmdDaemon(rest: string[]): Promise<number> {
     const shutdown = async (): Promise<void> => {
       await handle.stop();
       try {
-        await Bun.write(pidPath, "");
+        rmSync(pidPath, { force: true });
       } catch {
         void 0;
       }
@@ -622,6 +630,8 @@ function openReadonlyStore(): Store | null {
 }
 
 function resolveBinary(bin: string): string | null {
+  const looksLikePath = /[\\/]/.test(bin) || /^[A-Za-z]:/.test(bin);
+  if (looksLikePath) return existsSync(bin) ? bin : null;
   const found = Bun.which(bin);
   if (found) return found;
   if (process.platform === "win32") {
@@ -638,6 +648,9 @@ function firstToken(command: string): string | null {
 const SHELL_BUILTINS = new Set([
   "echo", "printf", "cd", "pwd", "set", "export", "unset", "source", "alias",
   "exit", "return", "test", "true", "false", "read", "shift", "trap", "umask", "wait",
+  "time", "command", "type", "hash", "eval", "let", "local", "declare", "readonly",
+  "dir", "copy", "move", "del", "erase", "cls", "start", "call", "pushd", "popd",
+  "md", "rd", "ren", "chcp", "title", "ver", "prompt",
 ]);
 
 function collectRequiredBinaries(job: PulseJob): string[] {
@@ -933,8 +946,15 @@ async function main(argv: string[]): Promise<number> {
           return removed ? 0 : 3;
         }
         const jobId = typeof flags.job === "string" ? flags.job : "index-check";
-        const target = installGitHook(repoRoot, hookName, `pulse run ${jobId}`);
-        process.stdout.write(`已安装 ${hookName} → ${target}（执行 pulse run ${jobId}）\n`);
+        if (!loadJobs().jobs.some((job) => job.id === jobId)) {
+          process.stderr.write(`[WARN] 任务 ${jobId} 不存在（仍写入钩子，运行时会报找不到任务）\n`);
+        }
+        const bunBin = Bun.which("bun") ?? process.execPath;
+        const cliEntry = fileURLToPath(new URL(import.meta.url));
+        const quote = (value: string): string => `"${value.replace(/"/g, '\\"')}"`;
+        const command = `${quote(bunBin)} ${quote(cliEntry)} run ${jobId}`;
+        const target = installGitHook(repoRoot, hookName, command);
+        process.stdout.write(`已安装 ${hookName} → ${target}（执行 ${bunBin} … run ${jobId}）\n`);
         store.close();
         return 0;
       }

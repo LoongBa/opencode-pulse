@@ -164,9 +164,9 @@ retention: { history: 30d, artifacts: 7d }
 | **V-11** 守护控制面 | `PULSE_PORT=8787 bun run pulse daemon start`；另开终端 `curl http://127.0.0.1:8787/health` | `{"ok":true,"version":"2.4.0","heartbeatAgeSec":N,"tickAgeSec":N}` | curl 输出 |
 | **V-12** status/stats 一致 | `pulse status`、`pulse stats`、`curl -H "x-pulse-token: <token>" .../status` 与 `/stats` | `stats.a2aTasks/exposuresTotal/runsTotal` 与 `/status.summary` 相同 | 两个 JSON 对比 |
 | **V-13** 通知与 ACK | 制造一次失败任务 → `pulse notifications`；`pulse notifications --ack <id>` | 列表含记录；ACK 后 `--unacked` 不再显示 | `pulse notifications unacked` |
-| **V-14** 维护 | `pulse maintenance`；再 `pulse maintenance --vacuum`（先停 daemon） | 打印清理计数与前后体积；vacuum 成功或明确报错 | 终端输出 |
+| **V-14** 维护 | `pulse maintenance`；停 daemon 后 `pulse maintenance --vacuum` | 打印清理计数与前后体积；`--vacuum` 在 daemon 运行时会被拒绝（退出码 3），停 daemon 后成功 | 终端输出 |
 | **V-15** 导入导出 | `pulse export --out ./exp` → 新 `PULSE_HOME` 下 `pulse import ./exp` | 脱敏导出提示不可回灌；`--raw` 导出可回灌，同 id 跳过 | `pulse list` 数量 |
-| **V-16** git hook | `pulse hook install --hook pre-push --job demo-shell` | `.git/hooks/pre-push` 出现 `# >>> opencode-pulse` 块；remove 后消失 | `cat .git/hooks/pre-push` |
+| **V-16** git hook | `pulse hook install --hook pre-push --job demo-shell` | 钩子块内是**绝对路径**的 `bun <cli 入口> run <job>`（不依赖 PATH 上的 `pulse`）；remove 后消失 | `cat .git/hooks/pre-push` |
 | **V-17** worktree 隔离 | 任务加 `workspace: worktree`、`onPass: discard` 跑一次 | 主工作区无产物文件；`.pulse/worktrees` 归零 | `git status` 干净；目录为空 |
 | **V-18** PR 出口（需 gh + 远端） | `workspace: worktree` + `onPass: pr`，在测试远端仓库跑 | 生成分支并开 PR；重复同 occurrence 不重复开 PR；缺 gh 时 `failed(config)` 且保留 worktree | `gh pr list` / `pulse logs` |
 
@@ -250,10 +250,13 @@ retention: { history: 30d, artifacts: 7d }
 | V-22 未暴露 | 通过 | `-32004` |
 | V-23 stream | 通过 | working → completed 两帧后结束 |
 | V-24 取消/配额 | 通过 | cancel 后 3s 仍 canceled；超限 `-32005` |
-| V-25 Driver | 单测通过 | `driver=generic-cli` 命令拼装/降级/失败分类由 `drivers.test.ts` + `v2-driver-wiring.test.ts` 覆盖；CLI 实跑需可执行文件 |
+| V-25 Driver | 通过（实跑） | `driver=generic-cli` + `driverCommand:["bun","-e","…"]` CLI 实跑 succeeded；命令拼装/降级/失败分类由 `drivers.test.ts` + `v2-driver-wiring.test.ts` 覆盖 |
 | V-26 OC 薄壳 | 未验 | 需真实 OC 插件契约（ADR15 beta） |
 | V-27 CI | 通过 | GitHub Actions success |
 
 **验收发现并已修复**
-1. `doctor` 把 shell/builtin 内建命令（`echo` 等）误判为缺失外部依赖 → 增加内建命令排除表（v2.4.1）。
+1. `doctor` 把 shell/builtin 内建命令（`echo` 等）误判为缺失外部依赖 → 增加内建命令排除表，并补 Windows 内建与绝对路径处理（v2.4.1 / v2.4.2）。
 2. `gate` 已执行且失败却标记 `gate_not_evaluated` → 区分 `gate_failed` / `gate_not_evaluated`，并覆盖 `onFail=continue` 不伪造成功（v2.4.1）。
+3. `git hook` 只写 `pulse run …`，未全局安装时静默失效 → 改为绝对路径 `bun <cli> run <job>`，并对不存在的 job 给出 WARN（v2.4.2）。
+4. `maintenance --vacuum` 可能在有 daemon 时执行 → 运行期检测 `/health` 并拒绝，需先停 daemon（v2.4.2）。
+5. daemon 前台退出留下空 pid 文件 → 改为删除文件（v2.4.2）。
