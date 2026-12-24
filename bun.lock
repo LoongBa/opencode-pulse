@@ -11,7 +11,7 @@
     },
     "packages/adapter-oc": {
       "name": "@pulse/adapter-oc",
-      "version": "2.3.2",
+      "version": "2.4.0",
       "dependencies": {
         "@pulse/core": "workspace:*",
         "@pulse/drivers": "workspace:*",
@@ -19,7 +19,7 @@
     },
     "packages/cli": {
       "name": "@pulse/cli",
-      "version": "2.3.2",
+      "version": "2.4.0",
       "bin": {
         "pulse": "src/main.ts",
       },
@@ -30,14 +30,14 @@
     },
     "packages/core": {
       "name": "@pulse/core",
-      "version": "2.3.2",
+      "version": "2.4.0",
       "dependencies": {
         "yaml": "2.6.1",
       },
     },
     "packages/daemon": {
       "name": "@pulse/daemon",
-      "version": "2.3.2",
+      "version": "2.4.0",
       "bin": {
         "pulsed": "src/main.ts",
       },
@@ -48,14 +48,14 @@
     },
     "packages/drivers": {
       "name": "@pulse/drivers",
-      "version": "2.3.2",
+      "version": "2.4.0",
       "dependencies": {
         "@pulse/core": "workspace:*",
       },
     },
     "packages/mcp-server": {
       "name": "@pulse/mcp-server",
-      "version": "2.3.2",
+      "version": "2.4.0",
       "bin": {
         "pulse-mcp": "src/main.ts",
       },

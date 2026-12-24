@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { buildAgentCard, handleA2A } from "./a2a.ts";
+import { buildAgentCard, handleA2A, handleA2aStream } from "./a2a.ts";
 import type { A2AContext } from "./a2a.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -375,7 +375,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.3.4",
+          version: "2.4.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -390,6 +390,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       if (!authorized(req)) return json({ ok: false, error: "unauthorized" }, 401);
       if (pathname === "/a2a" && req.method === "POST") {
         const body = await req.json().catch(() => null);
+        const method = (body as { method?: string } | null)?.method;
+        if (method === "message/stream") {
+          return handleA2aStream(body, a2aContext(), req.signal);
+        }
         const response = await handleA2A(body, a2aContext());
         return json(response.payload, response.status);
       }

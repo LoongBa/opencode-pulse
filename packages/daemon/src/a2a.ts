@@ -73,7 +73,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.3.4",
+    version: "2.4.0",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -92,6 +92,100 @@ function taskIdFor(jobId: string, messageId: string): string {
   return `${jobId}:${createHash("sha256").update(messageId).digest("hex").slice(0, 16)}`;
 }
 
+interface StartTaskOk {
+  ok: true;
+  taskId: string;
+}
+
+interface StartTaskError {
+  ok: false;
+  error: { code: number; message: string };
+}
+
+function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskOk | StartTaskError {
+  const message = (params.message ?? {}) as Record<string, unknown>;
+  const messageId = typeof message.messageId === "string" ? message.messageId : "";
+  if (!messageId) return { ok: false, error: { code: -32602, message: "message.messageId 必填（幂等键）" } };
+  const metadata = (message.metadata ?? params.metadata ?? {}) as Record<string, unknown>;
+  const jobId = typeof metadata.jobId === "string" ? metadata.jobId : "";
+  if (!jobId) return { ok: false, error: { code: -32602, message: "metadata.jobId 必填" } };
+  const job = ctx.jobs().find((candidate) => candidate.id === jobId);
+  if (!job) return { ok: false, error: { code: -32602, message: `Unknown job: ${jobId}` } };
+  if (job.a2a !== true) return { ok: false, error: { code: -32004, message: `Job not exposed via A2A: ${jobId}` } };
+  if (!job.enabled) return { ok: false, error: { code: -32004, message: `Job disabled: ${jobId}` } };
+
+  const existing = ctx.store.findA2aTaskByMessageId(job.id, messageId);
+  if (existing) return { ok: true, taskId: existing.id };
+
+  const limit = job.a2aLimitPerHour ?? 30;
+  const windowStart = Math.floor(ctx.now() / 3_600_000) * 3_600_000;
+  const globalLimitRaw = Number(process.env.PULSE_A2A_GLOBAL_PER_HOUR ?? "200");
+  const globalLimit = Number.isFinite(globalLimitRaw) && globalLimitRaw > 0 ? globalLimitRaw : 200;
+  const globalRate = ctx.store.bumpA2aWindow("__global__", windowStart, globalLimit);
+  if (!globalRate.allowed) {
+    ctx.log("warn", "a2a.global_rate_limited", { count: globalRate.count, limit: globalLimit, windowStart });
+    return {
+      ok: false,
+      error: {
+        code: -32005,
+        message: `global rate limited: ${globalRate.count}/${globalLimit} per hour`,
+      },
+    };
+  }
+  const rate = ctx.store.bumpA2aWindow(job.id, windowStart, limit);
+  if (!rate.allowed) {
+    ctx.log("warn", "a2a.rate_limited", { jobId: job.id, count: rate.count, limit, windowStart });
+    return {
+      ok: false,
+      error: { code: -32005, message: `rate limited: ${rate.count}/${limit} per hour` },
+    };
+  }
+
+  const taskId = taskIdFor(job.id, messageId);
+  const occurrenceId = `${job.id}:${taskId}`;
+  const now = ctx.now();
+  ctx.store.createA2aTask({ id: taskId, messageId: `${job.id}|${messageId}`, jobId: job.id, occurrenceId, state: "working", now });
+  const controller = new AbortController();
+  ctx.controllers.set(taskId, controller);
+  void (async () => {
+    try {
+      const outcome = await ctx.scheduler.dispatchEvent(job, {
+        triggerKind: "a2a",
+        signal: controller.signal,
+        now,
+      });
+      const current = ctx.store.getA2aTask(taskId);
+      const state = outcome ? mapState(outcome.status) : "failed";
+      if (current && current.state !== "working") {
+        ctx.store.updateA2aTask(taskId, {
+          summary: outcome?.summary ?? current.summary ?? "interrupted",
+          runId: outcome?.runId ?? current.runId ?? undefined,
+          now: ctx.now(),
+        });
+        ctx.log("info", "a2a.task_finished_after_cancel", { taskId, keptState: current.state });
+      } else {
+        ctx.store.updateA2aTask(taskId, {
+          state,
+          summary: outcome?.summary ?? "admission_denied_or_no_outcome",
+          runId: outcome?.runId,
+          now: ctx.now(),
+        });
+        ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId });
+      }
+    } catch (error) {
+      ctx.store.updateA2aTask(taskId, {
+        state: "failed",
+        summary: (error as Error).message,
+        now: ctx.now(),
+      });
+      ctx.log("warn", "a2a.task_error", { taskId, error: (error as Error).message });
+    } finally {
+      ctx.controllers.delete(taskId);
+    }
+  })();
+  return { ok: true, taskId };
+}
+
 export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ status: number; payload: unknown }> {
   if (Array.isArray(body) || body === null || typeof body !== "object") {
     return rpcError(null, -32600, "Invalid Request");
@@ -104,109 +198,10 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
   const params = request.params ?? {};
 
   if (request.method === "message/send") {
-    const message = (params.message ?? {}) as Record<string, unknown>;
-    const messageId = typeof message.messageId === "string" ? message.messageId : "";
-    if (!messageId) return rpcError(id, -32602, "message.messageId 必填（幂等键）");
-    const metadata = (message.metadata ?? params.metadata ?? {}) as Record<string, unknown>;
-    const jobId = typeof metadata.jobId === "string" ? metadata.jobId : "";
-    if (!jobId) return rpcError(id, -32602, "metadata.jobId 必填");
-    const job = ctx.jobs().find((candidate) => candidate.id === jobId);
-    if (!job) return rpcError(id, -32602, `Unknown job: ${jobId}`);
-    if (job.a2a !== true) return rpcError(id, -32004, `Job not exposed via A2A: ${jobId}`);
-    if (!job.enabled) return rpcError(id, -32004, `Job disabled: ${jobId}`);
-
-    const existing = ctx.store.findA2aTaskByMessageId(job.id, messageId);
-    if (existing) return rpcResult(id, taskView(ctx.store, existing.id));
-
-    const limit = job.a2aLimitPerHour ?? 30;
-    const windowStart = Math.floor(ctx.now() / 3_600_000) * 3_600_000;
-    const globalLimitRaw = Number(process.env.PULSE_A2A_GLOBAL_PER_HOUR ?? "200");
-    const globalLimit = Number.isFinite(globalLimitRaw) && globalLimitRaw > 0 ? globalLimitRaw : 200;
-    const globalRate = ctx.store.bumpA2aWindow("__global__", windowStart, globalLimit);
-    if (!globalRate.allowed) {
-      ctx.log("warn", "a2a.global_rate_limited", { count: globalRate.count, limit: globalLimit, windowStart });
-      return {
-        status: 200,
-        payload: {
-          jsonrpc: "2.0",
-          id,
-          error: {
-            code: -32005,
-            message: `global rate limited: ${globalRate.count}/${globalLimit} per hour`,
-            data: { retryAfterMs: Math.max(0, globalRate.resetAt - ctx.now()), resetAt: globalRate.resetAt },
-          },
-        },
-      };
-    }
-    const rate = ctx.store.bumpA2aWindow(job.id, windowStart, limit);
-    if (!rate.allowed) {
-      ctx.log("warn", "a2a.rate_limited", { jobId: job.id, count: rate.count, limit, windowStart });
-      return {
-        status: 200,
-        payload: {
-          jsonrpc: "2.0",
-          id,
-          error: {
-            code: -32005,
-            message: `rate limited: ${rate.count}/${limit} per hour`,
-            data: { retryAfterMs: Math.max(0, rate.resetAt - ctx.now()), resetAt: rate.resetAt },
-          },
-        },
-      };
-    }
-
-    const taskId = taskIdFor(job.id, messageId);
-    const occurrenceId = `${job.id}:${taskId}`;
-    const now = ctx.now();
-    ctx.store.createA2aTask({
-      id: taskId,
-      messageId: `${job.id}|${messageId}`,
-      jobId: job.id,
-      occurrenceId,
-      state: "working",
-      now,
-    });
-    const controller = new AbortController();
-    ctx.controllers.set(taskId, controller);
-    void (async () => {
-      try {
-        const outcome = await ctx.scheduler.dispatchEvent(job, {
-          triggerKind: "a2a",
-          signal: controller.signal,
-          now,
-        });
-        const current = ctx.store.getA2aTask(taskId);
-        const state = outcome ? mapState(outcome.status) : "failed";
-        if (current && current.state !== "working") {
-          ctx.store.updateA2aTask(taskId, {
-            summary: outcome?.summary ?? current.summary ?? "interrupted",
-            runId: outcome?.runId ?? current.runId ?? undefined,
-            now: ctx.now(),
-          });
-          ctx.log("info", "a2a.task_finished_after_cancel", { taskId, keptState: current.state });
-        } else {
-          ctx.store.updateA2aTask(taskId, {
-            state,
-            summary: outcome?.summary ?? "admission_denied_or_no_outcome",
-            runId: outcome?.runId,
-            now: ctx.now(),
-          });
-          ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId });
-        }
-      } catch (error) {
-        ctx.store.updateA2aTask(taskId, {
-          state: "failed",
-          summary: (error as Error).message,
-          now: ctx.now(),
-        });
-        ctx.log("warn", "a2a.task_error", { taskId, error: (error as Error).message });
-      } finally {
-        ctx.controllers.delete(taskId);
-      }
-    })();
-    return rpcResult(id, taskView(ctx.store, taskId));
+    const started = startTask(params, ctx);
+    if (!started.ok) return rpcError(id, started.error.code, started.error.message);
+    return rpcResult(id, taskView(ctx.store, started.taskId));
   }
-
   if (request.method === "tasks/get") {
     const taskId = typeof params.id === "string" ? params.id : "";
     if (!taskId) return rpcError(id, -32602, "id 必填");
@@ -229,4 +224,63 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
   }
 
   return rpcError(id, -32601, `Method not found: ${request.method}`);
+}
+const TERMINAL_STATES = new Set(["completed", "failed", "canceled"]);
+const STREAM_POLL_MS = 200;
+const STREAM_MAX_MS = 10 * 60_000;
+
+function sseFrame(id: string | number | null, payload: unknown): string {
+  return `data: ${JSON.stringify({ jsonrpc: "2.0", id, result: payload })}\n\n`;
+}
+
+export function handleA2aStream(body: unknown, ctx: A2AContext, signal: AbortSignal): Response {
+  const headers = {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache",
+    connection: "keep-alive",
+  };
+  const request = (body ?? {}) as JsonRpcBody;
+  const id = request.id ?? null;
+  const params = request.params ?? {};
+  const encoder = new TextEncoder();
+  const startedAt = ctx.now();
+
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (text: string): void => {
+        controller.enqueue(encoder.encode(text));
+      };
+      if (request.jsonrpc !== "2.0" || request.method !== "message/stream") {
+        send(
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32600, message: "Invalid Request" } })}\n\n`,
+        );
+        controller.close();
+        return;
+      }
+      const started = startTask(params, ctx);
+      if (!started.ok) {
+        send(
+          `data: ${JSON.stringify({ jsonrpc: "2.0", id, error: started.error })}\n\n`,
+        );
+        controller.close();
+        return;
+      }
+      const taskId = started.taskId;
+      for (;;) {
+        if (signal.aborted) break;
+        const view = taskView(ctx.store, taskId) as { status?: { state?: string } } | null;
+        if (!view) {
+          send(`data: ${JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: `Unknown task: ${taskId}` } })}\n\n`);
+          break;
+        }
+        send(sseFrame(id, view));
+        const state = view.status?.state ?? "";
+        if (TERMINAL_STATES.has(state)) break;
+        if (ctx.now() - startedAt > STREAM_MAX_MS) break;
+        await Bun.sleep(STREAM_POLL_MS);
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, { headers });
 }

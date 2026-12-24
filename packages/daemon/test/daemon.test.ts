@@ -622,6 +622,109 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
     }
   });
 
+  test("message/stream 以 SSE 返回 working 到 completed（Y-01）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const job = a2aJob("stream-job", true, "echo stream");
+    if (job.job) saveJobFile(join(home, "jobs"), job.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const response = await fetch(`${handle.baseUrl}/a2a`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pulse-token": token, accept: "text/event-stream" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "message/stream",
+          params: {
+            message: { role: "user", messageId: "stream-1", metadata: { jobId: "stream-job" }, parts: [{ type: "text", text: "go" }] },
+          },
+        }),
+      });
+      expect(response.headers.get("content-type") ?? "").toContain("text/event-stream");
+      const reader = response.body?.getReader();
+      expect(reader).toBeTruthy();
+      const decoder = new TextDecoder();
+      let text = "";
+      for (let i = 0; i < 60; i++) {
+        const chunk = await reader!.read();
+        if (chunk.done) break;
+        text += decoder.decode(chunk.value, { stream: true });
+        if (text.includes('"state":"completed"')) break;
+      }
+      await reader!.cancel();
+      expect(text).toContain('"state":"working"');
+      expect(text).toContain('"state":"completed"');
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("已终态 messageId 重放 stream 立即终态（Y-02）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const job = a2aJob("stream-job2", true, "echo stream2");
+    if (job.job) saveJobFile(join(home, "jobs"), job.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const send = (method: string, rpcId: number) =>
+        fetch(`${handle.baseUrl}/a2a`, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-pulse-token": token },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpcId,
+            method,
+            params: {
+              message: { role: "user", messageId: "stream-2", metadata: { jobId: "stream-job2" }, parts: [{ type: "text", text: "go" }] },
+            },
+          }),
+        });
+      const first = await send("message/send", 1);
+      const firstBody = (await first.json()) as { result?: { id?: string } };
+      const taskId = firstBody.result?.id ?? "";
+      expect(taskId).toContain("stream-job2:");
+      for (let i = 0; i < 40; i++) {
+        const poll = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 9, method: "tasks/get", params: { id: taskId } });
+        const state = (poll.result as { status?: { state?: string } } | undefined)?.status?.state;
+        if (state === "completed") break;
+        await Bun.sleep(50);
+      }
+      const stream = await send("message/stream", 2);
+      const text = await stream.text();
+      expect(text).toContain('"state":"completed"');
+      expect(text.match(/data:/g)?.length ?? 0).toBeGreaterThanOrEqual(1);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("未暴露任务 stream 返回 error 帧（Y-03）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const hidden = a2aJob("hidden-stream", false, "echo x");
+    if (hidden.job) saveJobFile(join(home, "jobs"), hidden.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const response = await fetch(`${handle.baseUrl}/a2a`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pulse-token": token },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "message/stream",
+          params: {
+            message: { role: "user", messageId: "h-1", metadata: { jobId: "hidden-stream" }, parts: [{ type: "text", text: "go" }] },
+          },
+        }),
+      });
+      const text = await response.text();
+      expect(text).toContain("-32004");
+    } finally {
+      await handle.stop();
+    }
+  });
+
   test("tasks/cancel 对运行中任务生效并落 canceled（R-03）", async () => {
     const home = tempHome();
     const token = "a2a-token-1234567890";
