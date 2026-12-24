@@ -45,6 +45,12 @@ auditor: oracle（方案评审 PASS WITH CONDITIONS）
 | S-03 | `/stats` 与 `pulse stats` 计数一致；离线 degradedWatchers=null | 完成（冒烟） |
 | S-04 | CI 四步在本地同命令全绿 | 完成（encoding/typecheck/test/install） |
 
+### CI 实跑
+
+- 首次 Actions（V2 push）**失败**：3 个用例在无 `opencode` 的 Ubuntu 上把「driver 不可用」误施加到非 llm 任务。
+- 修复：`engine` 只在任务**包含 llm 步骤**时才要求 driver；非 llm 任务不受影响。
+- 复跑：`gh run 51481282410` **success**（211 → 214 pass 全绿）。
+
 ## 五、遗留
 
 | 项 | 状态 |
