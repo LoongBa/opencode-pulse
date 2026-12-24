@@ -360,7 +360,10 @@ export class Store {
   }
 
   removeJob(id: string): void {
-    this.db.query("DELETE FROM jobs WHERE id = ?").run(id);
+    this.db.transaction(() => {
+      this.db.query("DELETE FROM jobs WHERE id = ?").run(id);
+      this.db.query("DELETE FROM kv_state WHERE key = ?").run(`a2a_rate:${id}`);
+    })();
   }
 
   insertRun(input: NewRunInput): { run: RunRecord; duplicated: boolean } {
@@ -899,10 +902,27 @@ export class Store {
       | { id: string }
       | null;
     if (row) return this.getA2aTask(row.id);
-    const legacy = this.db.query("SELECT id FROM a2a_tasks WHERE message_id = ?").get(messageId) as
-      | { id: string }
-      | null;
+    const legacy = this.db
+      .query("SELECT id FROM a2a_tasks WHERE message_id = ? AND job_id = ?")
+      .get(messageId, jobId) as { id: string } | null;
     return legacy ? this.getA2aTask(legacy.id) : null;
+  }
+
+  pruneOrphanA2aTasks(now: number, retentionMs: number): number {
+    const cutoff = now - retentionMs;
+    const rows = this.db
+      .query(
+        `SELECT id, job_id AS jobId FROM a2a_tasks
+         WHERE created_at < ? AND state != 'working' AND job_id NOT IN (SELECT id FROM jobs)`,
+      )
+      .all(cutoff) as Array<{ id: string; jobId: string }>;
+    let removed = 0;
+    for (const row of rows) {
+      const result = this.db.query("DELETE FROM a2a_tasks WHERE id = ?").run(row.id);
+      removed += Number(result.changes ?? 0);
+      this.db.query("DELETE FROM kv_state WHERE key = ?").run(`a2a_rate:${row.jobId}`);
+    }
+    return removed;
   }
 
   countStaleRuns(cutoff: number): number {

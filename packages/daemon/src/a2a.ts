@@ -73,7 +73,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.3.2",
+    version: "2.3.3",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -175,14 +175,24 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
           signal: controller.signal,
           now,
         });
+        const current = ctx.store.getA2aTask(taskId);
         const state = outcome ? mapState(outcome.status) : "failed";
-        ctx.store.updateA2aTask(taskId, {
-          state,
-          summary: outcome?.summary ?? "admission_denied_or_no_outcome",
-          runId: outcome?.runId,
-          now: ctx.now(),
-        });
-        ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId });
+        if (current && current.state !== "working") {
+          ctx.store.updateA2aTask(taskId, {
+            summary: outcome?.summary ?? current.summary ?? "interrupted",
+            runId: outcome?.runId ?? current.runId ?? undefined,
+            now: ctx.now(),
+          });
+          ctx.log("info", "a2a.task_finished_after_cancel", { taskId, keptState: current.state });
+        } else {
+          ctx.store.updateA2aTask(taskId, {
+            state,
+            summary: outcome?.summary ?? "admission_denied_or_no_outcome",
+            runId: outcome?.runId,
+            now: ctx.now(),
+          });
+          ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId });
+        }
       } catch (error) {
         ctx.store.updateA2aTask(taskId, {
           state: "failed",

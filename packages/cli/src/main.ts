@@ -341,7 +341,7 @@ async function cmdMaintenance(rest: string[], store: Store, now: number): Promis
     const orphanMs = (Number.isFinite(days) && days > 0 ? days : 30) * 86_400_000;
     runs += store.pruneOrphanRuns(now, orphanMs);
     notifications += store.pruneOrphanNotifications(now, orphanMs);
-    const a2aRemoved = store.pruneA2aTasks(now, orphanMs);
+    const a2aRemoved = store.pruneA2aTasks(now, orphanMs) + store.pruneOrphanA2aTasks(now, orphanMs);
     syncExposures(store, jobs, now);
     let vacuumed = "未执行";
     if (vacuum) {

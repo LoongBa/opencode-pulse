@@ -625,7 +625,7 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
   test("tasks/cancel 对运行中任务生效并落 canceled（R-03）", async () => {
     const home = tempHome();
     const token = "a2a-token-1234567890";
-    const slow = a2aJob("slow-job", true, "sleep 3");
+    const slow = a2aJob("slow-job", true, "sleep 1");
     if (slow.job) saveJobFile(join(home, "jobs"), slow.job);
     const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
     try {
@@ -638,12 +638,7 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
       const taskId = String((sent.result as { id?: string } | undefined)?.id ?? "");
       const canceled = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: taskId } });
       expect((canceled.result as { status?: { state?: string } } | undefined)?.status?.state).toBe("canceled");
-      for (let i = 0; i < 40; i++) {
-        const poll = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 98, method: "tasks/get", params: { id: taskId } });
-        const state = (poll.result as { status?: { state?: string } } | undefined)?.status?.state;
-        if (state === "canceled") break;
-        await Bun.sleep(50);
-      }
+      await Bun.sleep(1300);
       const got = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 3, method: "tasks/get", params: { id: taskId } });
       expect((got.result as { status?: { state?: string } } | undefined)?.status?.state).toBe("canceled");
     } finally {
