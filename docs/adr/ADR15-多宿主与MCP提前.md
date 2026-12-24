@@ -29,7 +29,7 @@
   2. 一个真实 MCP 客户端完成 `initialize → tools/list → tools/call`；
   3. `onPass=pr` 在真实远端仓库产出 PR，重复 occurrence 不重复开 PR。
 - **实现口径**：Driver 通过可注入 `exec` 做单元验证；MCP 用**换行分隔 JSON-RPC**（MCP stdio 规范），工具执行失败返回 `result.isError=true`；MCP 工具经 daemon HTTP（token）走同一护栏路径。
-- **取代关系**：ADR-8 的「MCP/A2A 放 v4.0」排期由本 ADR 取代；A2A 排期改为 v2.1 起。
+- **取代关系**：ADR-8 的「MCP/A2A 放 v4.0」排期由本 ADR 取代；A2A 已于 v2.1.0 落地子集（`a2a:true` 暴露 + agent card + message/send + tasks/get + tasks/cancel），完整规范（streaming/push/exposures 表/限流）留待后续。
 
 ## 备选方案
 

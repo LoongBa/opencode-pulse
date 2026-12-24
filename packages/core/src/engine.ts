@@ -290,13 +290,16 @@ export async function executeJob(
       const failedStepIsGate = failedSpec?.gate === true;
       const toleratedFailure = pipeline.toleratedFailures > 0;
 
+      const canceled = controller.signal.aborted || pipeline.failureClass === "user_cancel";
       status = spec.dryRun
         ? "skipped"
-        : pipeline.failed || gateMissing || toleratedFailure
-          ? "failed"
-          : pipeline.noop
-            ? "noop"
-            : "succeeded";
+        : canceled
+          ? "canceled"
+          : pipeline.failed || gateMissing || toleratedFailure
+            ? "failed"
+            : pipeline.noop
+              ? "noop"
+              : "succeeded";
       failureClass =
         failedStepIsGate || gateMissing
           ? "gate"
@@ -546,7 +549,9 @@ export async function executeJob(
         {
           status: nextStatus,
           consecutiveFailures:
-            outcome.status === "succeeded" || outcome.status === "noop" ? 0 : previousFailures + 1,
+            outcome.status === "succeeded" || outcome.status === "noop" || outcome.status === "canceled"
+              ? 0
+              : previousFailures + 1,
           iteration: previousIteration + 1,
           nextDueAt,
         },

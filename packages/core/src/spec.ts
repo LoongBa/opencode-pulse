@@ -27,7 +27,7 @@ export interface LoadError {
 }
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,63}$/;
-const TRIGGER_KINDS: TriggerKind[] = ["cron", "at", "interval", "adaptive", "event", "manual"];
+const TRIGGER_KINDS: TriggerKind[] = ["cron", "at", "interval", "adaptive", "event", "manual", "a2a"];
 const RUNNER_KINDS: RunnerKind[] = ["shell", "http", "llm", "builtin", "code"];
 const SESSION_MODES: SessionMode[] = ["new", "inherit", "named", "reuse", "worktree"];
 const CHANNELS: DeliveryChannel[] = ["session_only", "desktop", "webhook"];
@@ -329,6 +329,14 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   }
   const overlap = asString(triggerRaw?.overlap) ?? "skip";
   const workspaceRaw = asString(input.workspace) ?? "repo";
+  const a2aEnabled = asBoolean(input.a2a) ?? false;
+  if (a2aEnabled) {
+    const shellRules = isRecord(input.grants) && Array.isArray(input.grants.shell) ? input.grants.shell.length : 0;
+    const networkRules = isRecord(input.grants) && Array.isArray(input.grants.network) ? input.grants.network.length : 0;
+    if (shellRules === 0 && networkRules === 0) {
+      errors.push('a2a=true 必须提供显式 grants.shell 或 grants.network 白名单（禁止 fail-open 暴露）');
+    }
+  }
   const driverRaw = asString(input.driver) ?? "opencode";
   if (!["opencode", "dsh", "generic-cli"].includes(driverRaw)) {
     errors.push(`driver 非法："${driverRaw}"（opencode / dsh / generic-cli）`);
@@ -504,6 +512,7 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     workspace: workspaceRaw as "repo" | "worktree",
     driver: driverRaw as "opencode" | "dsh" | "generic-cli",
     driverCommand,
+    a2a: a2aEnabled,
     trigger: {
       kind: kind as TriggerKind,
       cron: cronExpr,

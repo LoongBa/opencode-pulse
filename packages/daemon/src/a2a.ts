@@ -1,0 +1,164 @@
+import type { LogFn, PulseJob, RunOutcome, Store } from "@pulse/core";
+import type { Scheduler } from "@pulse/core";
+import { createHash } from "node:crypto";
+
+export interface A2AContext {
+  jobs: () => PulseJob[];
+  store: Store;
+  scheduler: Scheduler;
+  now: () => number;
+  log: LogFn;
+  controllers: Map<string, AbortController>;
+  baseUrl: string;
+}
+
+interface JsonRpcBody {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+function rpcResult(id: string | number | null, payload: unknown): { status: number; payload: unknown } {
+  return { status: 200, payload: { jsonrpc: "2.0", id, result: payload } };
+}
+
+function rpcError(id: string | number | null, code: number, message: string): { status: number; payload: unknown } {
+  return { status: 200, payload: { jsonrpc: "2.0", id, error: { code, message } } };
+}
+
+export function taskView(store: Store, id: string): unknown | null {
+  const task = store.getA2aTask(id);
+  if (!task) return null;
+  return {
+    id: task.id,
+    status: { state: task.state, timestamp: new Date(task.updatedAt).toISOString() },
+    artifacts: task.summary
+      ? [{ artifactId: `${task.id}-summary`, name: "summary", parts: [{ type: "text", text: task.summary }] }]
+      : [],
+    metadata: { jobId: task.jobId, runId: task.runId, occurrenceId: task.occurrenceId },
+  };
+}
+
+export function buildAgentCard(ctx: A2AContext): unknown {
+  const skills = ctx.jobs()
+    .filter((job) => job.a2a === true && job.enabled)
+    .map((job) => ({
+      id: job.id,
+      name: job.name,
+      description: `Pulse job (${job.trigger.kind})`,
+      tags: ["pulse", job.trigger.kind],
+    }));
+  return {
+    name: "opencode-pulse",
+    description: "Local unattended scheduler (cron/events/loops) with hard gates",
+    version: "2.1.0",
+    url: `${ctx.baseUrl}/a2a`,
+    capabilities: { streaming: false, pushNotifications: false },
+    defaultInputModes: ["text/plain"],
+    defaultOutputModes: ["text/plain"],
+    skills,
+  };
+}
+
+function mapState(status: RunOutcome["status"]): string {
+  if (status === "succeeded" || status === "noop") return "completed";
+  if (status === "canceled") return "canceled";
+  return "failed";
+}
+
+function taskIdFor(jobId: string, messageId: string): string {
+  return `${jobId}:${createHash("sha256").update(messageId).digest("hex").slice(0, 16)}`;
+}
+
+export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ status: number; payload: unknown }> {
+  if (Array.isArray(body) || body === null || typeof body !== "object") {
+    return rpcError(null, -32600, "Invalid Request");
+  }
+  const request = body as JsonRpcBody;
+  if (request.jsonrpc !== "2.0" || typeof request.method !== "string") {
+    return rpcError(request.id ?? null, -32600, "Invalid Request");
+  }
+  const id = request.id ?? null;
+  const params = request.params ?? {};
+
+  if (request.method === "message/send") {
+    const message = (params.message ?? {}) as Record<string, unknown>;
+    const messageId = typeof message.messageId === "string" ? message.messageId : "";
+    if (!messageId) return rpcError(id, -32602, "message.messageId 必填（幂等键）");
+    const metadata = (message.metadata ?? params.metadata ?? {}) as Record<string, unknown>;
+    const jobId = typeof metadata.jobId === "string" ? metadata.jobId : "";
+    if (!jobId) return rpcError(id, -32602, "metadata.jobId 必填");
+    const job = ctx.jobs().find((candidate) => candidate.id === jobId);
+    if (!job) return rpcError(id, -32602, `Unknown job: ${jobId}`);
+    if (job.a2a !== true) return rpcError(id, -32004, `Job not exposed via A2A: ${jobId}`);
+    if (!job.enabled) return rpcError(id, -32004, `Job disabled: ${jobId}`);
+
+    const existing = ctx.store.findA2aTaskByMessageId(messageId);
+    if (existing) return rpcResult(id, taskView(ctx.store, existing.id));
+
+    const taskId = taskIdFor(job.id, messageId);
+    const occurrenceId = `${job.id}:${taskId}`;
+    const now = ctx.now();
+    ctx.store.createA2aTask({
+      id: taskId,
+      messageId,
+      jobId: job.id,
+      occurrenceId,
+      state: "working",
+      now,
+    });
+    const controller = new AbortController();
+    ctx.controllers.set(taskId, controller);
+    void (async () => {
+      try {
+        const outcome = await ctx.scheduler.dispatchEvent(job, {
+          triggerKind: "a2a",
+          signal: controller.signal,
+          now,
+        });
+        const state = outcome ? mapState(outcome.status) : "failed";
+        ctx.store.updateA2aTask(taskId, {
+          state,
+          summary: outcome?.summary ?? "admission_denied_or_no_outcome",
+          runId: outcome?.runId,
+          now: ctx.now(),
+        });
+        ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId });
+      } catch (error) {
+        ctx.store.updateA2aTask(taskId, {
+          state: "failed",
+          summary: (error as Error).message,
+          now: ctx.now(),
+        });
+        ctx.log("warn", "a2a.task_error", { taskId, error: (error as Error).message });
+      } finally {
+        ctx.controllers.delete(taskId);
+      }
+    })();
+    return rpcResult(id, taskView(ctx.store, taskId));
+  }
+
+  if (request.method === "tasks/get") {
+    const taskId = typeof params.id === "string" ? params.id : "";
+    if (!taskId) return rpcError(id, -32602, "id 必填");
+    const view = taskView(ctx.store, taskId);
+    if (!view) return rpcError(id, -32602, `Unknown task: ${taskId}`);
+    return rpcResult(id, view);
+  }
+
+  if (request.method === "tasks/cancel") {
+    const taskId = typeof params.id === "string" ? params.id : "";
+    if (!taskId) return rpcError(id, -32602, "id 必填");
+    const task = ctx.store.getA2aTask(taskId);
+    if (!task) return rpcError(id, -32602, `Unknown task: ${taskId}`);
+    if (task.state !== "working") return rpcResult(id, taskView(ctx.store, taskId));
+    ctx.controllers.get(taskId)?.abort();
+    ctx.store.cancelRunsByOccurrence(task.jobId, task.occurrenceId, ctx.now());
+    ctx.store.updateA2aTask(taskId, { state: "canceled", summary: "canceled by A2A", now: ctx.now() });
+    ctx.controllers.delete(taskId);
+    return rpcResult(id, taskView(ctx.store, taskId));
+  }
+
+  return rpcError(id, -32601, `Method not found: ${request.method}`);
+}

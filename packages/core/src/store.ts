@@ -121,6 +121,19 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE jobs ADD COLUMN paused_reason TEXT;
   `,
+  `
+  CREATE TABLE IF NOT EXISTS a2a_tasks (
+    id TEXT PRIMARY KEY,
+    message_id TEXT NOT NULL UNIQUE,
+    job_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    summary TEXT,
+    run_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  `,
 ];
 
 interface JobRow {
@@ -786,6 +799,102 @@ export class Store {
       }
     })();
     return removed;
+  }
+
+  createA2aTask(input: {
+    id: string;
+    messageId: string;
+    jobId: string;
+    occurrenceId: string;
+    state: string;
+    summary?: string;
+    runId?: string;
+    now: number;
+  }): void {
+    this.db
+      .query(
+        `INSERT INTO a2a_tasks (id, message_id, job_id, occurrence_id, state, summary, run_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.messageId,
+        input.jobId,
+        input.occurrenceId,
+        input.state,
+        input.summary ?? null,
+        input.runId ?? null,
+        input.now,
+        input.now,
+      );
+  }
+
+  updateA2aTask(
+    id: string,
+    patch: { state?: string; summary?: string; runId?: string; now: number },
+  ): void {
+    const current = this.getA2aTask(id);
+    if (!current) return;
+    this.db
+      .query("UPDATE a2a_tasks SET state = ?, summary = ?, run_id = ?, updated_at = ? WHERE id = ?")
+      .run(
+        patch.state ?? current.state,
+        patch.summary ?? current.summary,
+        patch.runId ?? current.runId,
+        patch.now,
+        id,
+      );
+  }
+
+  getA2aTask(id: string): {
+    id: string;
+    messageId: string;
+    jobId: string;
+    occurrenceId: string;
+    state: string;
+    summary: string | null;
+    runId: string | null;
+    createdAt: number;
+    updatedAt: number;
+  } | null {
+    const row = this.db
+      .query(
+        `SELECT id, message_id AS messageId, job_id AS jobId, occurrence_id AS occurrenceId,
+                state, summary, run_id AS runId, created_at AS createdAt, updated_at AS updatedAt
+         FROM a2a_tasks WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          messageId: string;
+          jobId: string;
+          occurrenceId: string;
+          state: string;
+          summary: string | null;
+          runId: string | null;
+          createdAt: number;
+          updatedAt: number;
+        }
+      | null;
+    return row ?? null;
+  }
+
+  findA2aTaskByMessageId(messageId: string): ReturnType<Store["getA2aTask"]> {
+    const row = this.db.query("SELECT id FROM a2a_tasks WHERE message_id = ?").get(messageId) as
+      | { id: string }
+      | null;
+    return row ? this.getA2aTask(row.id) : null;
+  }
+
+  cancelRunsByOccurrence(jobId: string, occurrenceId: string, now: number): number {
+    const result = this.db
+      .query(
+        `UPDATE runs SET status = 'canceled', failure_class = 'user_cancel', finished_at = ?,
+           summary = COALESCE(summary, 'canceled') WHERE job_id = ? AND occurrence_id = ?
+           AND status IN ('running','queued')`,
+      )
+      .run(now, jobId, occurrenceId);
+    return Number(result.changes ?? 0);
   }
 
   hasAnyActiveRuns(): boolean {

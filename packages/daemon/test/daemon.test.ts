@@ -376,6 +376,121 @@ describe("v2.0 mcp 事件源（P-05）", () => {
   });
 });
 
+describe("v2.1 A2A 子集（R-01…R-05）", () => {
+  const a2aJob = (id: string, a2a: boolean, command: string) =>
+    validateJob({
+      specVersion: 1,
+      id,
+      name: id,
+      a2a,
+      grants: { shell: [{ command: "echo *" }] },
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command, timeoutSec: 10 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+
+  async function rpc(baseUrl: string, token: string, body: unknown): Promise<{
+    result?: Record<string, unknown>;
+    error?: { code: number; message: string };
+  }> {
+    const response = await fetch(`${baseUrl}/a2a`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pulse-token": token },
+      body: JSON.stringify(body),
+    });
+    return (await response.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+  }
+
+  test("agent card 仅列暴露任务；未暴露任务被拒", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const exposed = a2aJob("a2a-job", true, "echo ok");
+    const hidden = a2aJob("hidden-job", false, "echo ok");
+    if (exposed.job) saveJobFile(join(home, "jobs"), exposed.job);
+    if (hidden.job) saveJobFile(join(home, "jobs"), hidden.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const card = await fetch(`${handle.baseUrl}/.well-known/agent-card.json`);
+      expect(card.status).toBe(200);
+      const cardBody = (await card.json()) as { skills: Array<{ id: string }> };
+      expect(cardBody.skills.map((skill) => skill.id)).toEqual(["a2a-job"]);
+
+      const rejected = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "m-hidden", metadata: { jobId: "hidden-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect(rejected.error?.code).toBe(-32004);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("message/send 异步完成，artifact 含摘要；同 messageId 幂等", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const exposed = a2aJob("a2a-job", true, "echo ok");
+    if (exposed.job) saveJobFile(join(home, "jobs"), exposed.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const sent = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "m-1", metadata: { jobId: "a2a-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      const taskId = String((sent.result as { id?: string } | undefined)?.id ?? "");
+      expect(taskId).toContain("a2a-job:");
+      await Bun.sleep(150);
+      const got = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 2, method: "tasks/get", params: { id: taskId } });
+      const task = got.result as { status?: { state?: string }; artifacts?: Array<{ parts: Array<{ text: string }> }> } | undefined;
+      expect(task?.status?.state).toBe("completed");
+      expect(task?.artifacts?.[0]?.parts[0]?.text ?? "").toContain("a2a-job");
+      const again = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "m-1", metadata: { jobId: "a2a-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect((again.result as { id?: string } | undefined)?.id).toBe(taskId);
+
+      const unknown = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 4, method: "tasks/get", params: { id: "nope" } });
+      expect(unknown.error?.code).toBe(-32602);
+      const method = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 5, method: "nope", params: {} });
+      expect(method.error?.code).toBe(-32601);
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("tasks/cancel 对运行中任务生效并落 canceled（R-03）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const slow = a2aJob("slow-job", true, "sleep 3");
+    if (slow.job) saveJobFile(join(home, "jobs"), slow.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const sent = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "m-slow", metadata: { jobId: "slow-job" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      const taskId = String((sent.result as { id?: string } | undefined)?.id ?? "");
+      const canceled = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 2, method: "tasks/cancel", params: { id: taskId } });
+      expect((canceled.result as { status?: { state?: string } } | undefined)?.status?.state).toBe("canceled");
+      await Bun.sleep(200);
+      const got = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 3, method: "tasks/get", params: { id: taskId } });
+      expect((got.result as { status?: { state?: string } } | undefined)?.status?.state).toBe("canceled");
+    } finally {
+      await handle.stop();
+    }
+  });
+});
+
 describe("v1.3 面板增强（L-05）", () => {
   test("包含最近运行与未 ACK，转义 HTML，不渲染 webhook 真值", () => {
     const home = tempHome();

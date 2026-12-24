@@ -67,15 +67,26 @@ export class Scheduler {
     return this.tickInternal(now);
   }
 
-  async dispatchEvent(job: PulseJob, now = this.deps.now()): Promise<RunOutcome | null> {
+  async dispatchEvent(
+    job: PulseJob,
+    options: { triggerKind?: PulseJob["trigger"]["kind"]; signal?: AbortSignal; now?: number } = {},
+  ): Promise<RunOutcome | null> {
+    const now = options.now ?? this.deps.now();
     const row = this.store.getJobRow(job.id);
     const status = (row?.status as JobStatus | undefined) ?? job.status;
     if (!job.enabled || status !== "active") return null;
     if (this.activeCount(job.id) > 0 && job.trigger.overlap === "skip") return null;
     if (this.totalActive() >= this.maxConcurrent) return null;
+    const recent = this.store.countOccurrencesSince(job.id, now - 3_600_000);
+    if (recent >= this.frequencyGuardPerHour) return null;
     this.active.set(job.id, this.activeCount(job.id) + 1);
     try {
-      return await executeJob(job, this.deps, { triggerKind: "event", scheduledAt: now, slot: 0 });
+      return await executeJob(job, this.deps, {
+        triggerKind: options.triggerKind ?? "event",
+        scheduledAt: now,
+        slot: 0,
+        signal: options.signal,
+      });
     } finally {
       const remaining = this.activeCount(job.id) - 1;
       if (remaining > 0) this.active.set(job.id, remaining);

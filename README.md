@@ -5,13 +5,13 @@
 - 方案总纲：`docs/OpenCode-Pulse-产品设计方案-v3.0.md`
 - 开发纪律：`AGENTS.md`（方案 → 独立评审 → 编码 → 独立复核 → 审核报告）
 - 当前迭代：`docs/3-开发迭代/任务看板.md`
-- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.0.0-rc.2`）
+- 版本节奏：`docs/adr/ADR14-版本节奏.md`（当前分支 V2：`2.1.0`）
 
 ## 快速开始
 
 ```bash
 bun install
-bun test            # 210 tests
+bun test            # 213 tests
 bun run typecheck   # tsc --noEmit
 ```
 
@@ -76,3 +76,13 @@ PULSE_DAEMON_URL=http://127.0.0.1:8787 PULSE_TOKEN=... pulse mcp
 - `onPass: pr | merge` 需 `workspace: worktree`；PR 幂等（同 occurrence 复用分支）；`gh` 缺失时保留现场并记 `failed(config)`。
 - Driver：`opencode` / `dsh` / `generic-cli`，能力不足自动降级并记日志。
 - 稳定 2.0.0 需真实宿主 + 真实 MCP 客户端联调（ADR15），当前为 rc。
+### A2A（v2.1）
+
+```bash
+# 仅暴露 a2a: true 且带 grants 白名单的任务
+curl http://127.0.0.1:8787/.well-known/agent-card.json
+curl -X POST http://127.0.0.1:8787/a2a -H "x-pulse-token: $TOKEN" -H "content-type: application/json" -d '
+{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"role":"user","messageId":"m-1","metadata":{"jobId":"daily"},"parts":[{"type":"text","text":"run"}]}}}'
+```
+
+`tasks/get` / `tasks/cancel` 用返回的 task id；`messageId` 是幂等键。

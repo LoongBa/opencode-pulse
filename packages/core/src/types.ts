@@ -1,7 +1,7 @@
 export const SPEC_VERSION = 1;
 export type SpecVersion = typeof SPEC_VERSION;
 
-export type TriggerKind = "cron" | "at" | "interval" | "adaptive" | "event" | "manual";
+export type TriggerKind = "cron" | "at" | "interval" | "adaptive" | "event" | "manual" | "a2a";
 export type EventKind = "fs" | "hook" | "webhook" | "mcp";
 export type RunnerKind = "shell" | "http" | "llm" | "builtin" | "code";
 export type JobStatus = "active" | "paused" | "tripped" | "dormant" | "completed" | "archived" | "missed";
@@ -150,6 +150,7 @@ export interface PulseJob {
   workspace?: "repo" | "worktree";
   driver?: "opencode" | "dsh" | "generic-cli";
   driverCommand?: string[];
+  a2a?: boolean;
   trigger: TriggerSpec;
   preGate?: PreGateSpec;
   pipeline: StepSpec[];

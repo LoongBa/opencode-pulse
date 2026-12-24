@@ -1,4 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { buildAgentCard, handleA2A } from "./a2a.ts";
+import type { A2AContext } from "./a2a.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -218,6 +220,17 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   if (reconciled > 0) log("warn", "startup.reconciled", { runs: reconciled });
 
   const scheduler = new Scheduler({ store, deps, jobs: initialJobs, tickMs: options.tickMs ?? 30_000 });
+  const a2aControllers = new Map<string, AbortController>();
+  let boundPort: number = options.port ?? 0;
+  const a2aContext = (): A2AContext => ({
+    jobs: loadJobs,
+    store,
+    scheduler,
+    now,
+    log,
+    controllers: a2aControllers,
+    baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${boundPort}`,
+  });
   const watchers = new Map<string, { signature: string; close: () => void; degraded: boolean }>();
 
   const reconcileWatchers = (jobs: PulseJob[]): void => {
@@ -347,14 +360,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.0.0-rc.2",
+          version: "2.1.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
         };
         return json(portrait);
       }
+      const loopback = ["127.0.0.1", "localhost", "::1", "[::1]"].includes(options.hostname ?? "127.0.0.1");
+      if (pathname === "/.well-known/agent-card.json" && req.method === "GET") {
+        if (!loopback && !authorized(req)) return json({ ok: false, error: "unauthorized" }, 401);
+        return json(buildAgentCard(a2aContext()));
+      }
       if (!authorized(req)) return json({ ok: false, error: "unauthorized" }, 401);
+      if (pathname === "/a2a" && req.method === "POST") {
+        const body = await req.json().catch(() => null);
+        const response = await handleA2A(body, a2aContext());
+        return json(response.payload, response.status);
+      }
       if (pathname === "/" && req.method === "GET") {
         const heartbeatAt = Number(store.kvGet("heartbeat_at") ?? "0") || null;
         return new Response(renderDashboard(loadJobs(), store, heartbeatAt, now()), {
@@ -541,6 +564,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     },
   });
 
+  boundPort = server.port ?? boundPort;
   return {
     port: server.port ?? 0,
     baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${server.port}`,
