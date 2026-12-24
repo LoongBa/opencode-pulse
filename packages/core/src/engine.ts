@@ -144,8 +144,9 @@ export async function executeJob(
     else options.signal.addEventListener("abort", () => controller.abort(), { once: true });
   }
   const lockHolder = `run-${newId()}`;
-  const driverSelection = deps.llmFor?.(job);
-  const driverError = driverSelection?.error;
+  const hasLlmStep = job.pipeline.some((step) => step.runner === "llm");
+  const driverSelection = hasLlmStep ? deps.llmFor?.(job) : undefined;
+  const driverError = hasLlmStep ? driverSelection?.error : undefined;
   const hasSideEffect = job.pipeline.some((step) => step.sideEffect === true);
   const baseAttempt = options.attemptNo ?? 1;
   const slot = options.slot ?? 0;
