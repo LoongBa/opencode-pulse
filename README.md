@@ -47,6 +47,20 @@ bun run pulse daemon install            # 打印 launchd / systemd / schtasks
 bun run pulse daemon install --apply    # 写入模板文件
 ```
 
+## 安装到 OpenCode v2
+
+**逐步安装 + 逐项验收清单**：[`docs/OpenCode-v2-安装与逐项验收清单.md`](docs/OpenCode-v2-安装与逐项验收清单.md)
+
+- **路径 A（推荐）**：`pulse daemon start` + 在 OC 注册 MCP Server（5 个工具：`pulse_create/list/control/logs/doctor`）。不需要 OC 插件契约，今天即可验证。
+- **路径 B（beta）**：`.opencode/plugin/pulse.ts` 薄壳，提供 `/loop`、`/pulse` 斜杠命令与 Agent 原生工具；OC v2 插件 API 尚未完成联调（ADR15），按官方文档调整这一层即可。
+
+```bash
+# 最小启动（路径 A）
+bun install
+PULSE_PORT=8787 bun run pulse daemon start
+bun run pulse daemon status          # {"ok":true,"version":"2.4.0",...}
+```
+
 ## 常用命令
 
 ```bash
