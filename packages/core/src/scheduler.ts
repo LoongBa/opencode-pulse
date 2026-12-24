@@ -241,6 +241,7 @@ export class Scheduler {
       }
     }
     this.store.pruneOrphanNotifications(now, 30 * 86_400_000);
+    this.store.pruneA2aTasks(now, 7 * 86_400_000);
     this.store.kvSet("last_prune_at", String(now), now);
   }
 

@@ -12,7 +12,7 @@
 | 分支 / 版本 | 内容 | 状态 |
 | --- | --- | --- |
 | `master` · **v1.4.0** | 内核闭环、时区/DST、整轮重试、用量、常驻 `pulsed`、事件、通知治理、worktree 隔离、模板与导入导出、配置对账与维护 | 稳定线（tag：`v1.2.2` / `v1.3.1` / `v1.4.0`） |
-| `V2` · **v2.2.0** | 多宿主 Driver、MCP stdio、worktree PR/merge、mcp 事件、A2A 子集、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
+| `V2` · **v2.3.0** | 多宿主 Driver、MCP stdio、worktree PR/merge、mcp 事件、A2A 子集、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
 
 > 发版纪律（ADR14）：能力扩展走次版本，只有引入第二宿主或对外 MCP/A2A 才升主版本。
 > ADR15 准入门槛：真实第二宿主（DSH/Claude）、真实 MCP 客户端、真实 PR 各跑通一次，才可宣称稳定 `2.x`。
@@ -78,7 +78,7 @@ pulse mcp                               # stdio MCP 服务（V2，需 daemon 运
 
 **治理**：grants（shell/network 白名单）、预算（job/repo/global）、连续失败熔断、DLQ、通知治理（去重/免打扰/升级/ACK 提醒/digest）、存储即脱敏。
 
-**协议面（V2）**：MCP stdio（换行 JSON-RPC，5 工具，`isError`）；A2A 子集（agent card、`message/send` 幂等、`tasks/get|cancel`、`a2aLimitPerHour`）。
+**协议面（V2）**：MCP stdio（换行 JSON-RPC，5 工具，`isError`）；A2A 子集（agent card + `a2aSkill`、`message/send` 幂等、`tasks/get|cancel`、per-job/全局配额、任务保留）。
 
 ## 包
 

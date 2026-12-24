@@ -152,6 +152,11 @@ export interface PulseJob {
   driverCommand?: string[];
   a2a?: boolean;
   a2aLimitPerHour?: number;
+  a2aSkill?: {
+    description?: string;
+    inputSchema?: Record<string, unknown>;
+    outputSchema?: Record<string, unknown>;
+  };
   trigger: TriggerSpec;
   preGate?: PreGateSpec;
   pipeline: StepSpec[];

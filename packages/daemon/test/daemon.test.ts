@@ -429,6 +429,75 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
     }
   });
 
+  test("agent card 使用 a2aSkill 元数据（T-02）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const job = validateJob({
+      specVersion: 1,
+      id: "skill-job",
+      name: "skill-job",
+      a2a: true,
+      a2aSkill: {
+        description: "生成日报",
+        inputSchema: { type: "object", properties: { day: { type: "string" } } },
+        outputSchema: { type: "object", properties: { text: { type: "string" } } },
+      },
+      grants: { shell: [{ command: "echo *" }] },
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo ok", timeoutSec: 10 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    expect(job.ok).toBe(true);
+    if (job.job) saveJobFile(join(home, "jobs"), job.job);
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const card = await fetch(`${handle.baseUrl}/.well-known/agent-card.json`);
+      const body = (await card.json()) as {
+        skills: Array<{ id: string; description?: string; inputSchema?: { type?: string } }>;
+      };
+      const skill = body.skills.find((item) => item.id === "skill-job");
+      expect(skill?.description).toBe("生成日报");
+      expect(skill?.inputSchema?.type).toBe("object");
+    } finally {
+      await handle.stop();
+    }
+  });
+
+  test("全局 A2A 配额用尽返回 -32005（T-03）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const a = a2aJob("quota-a", true, "echo a");
+    const b = a2aJob("quota-b", true, "echo b");
+    if (a.job) saveJobFile(join(home, "jobs"), a.job);
+    if (b.job) saveJobFile(join(home, "jobs"), b.job);
+    const previous = process.env.PULSE_A2A_GLOBAL_PER_HOUR;
+    process.env.PULSE_A2A_GLOBAL_PER_HOUR = "1";
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    try {
+      const first = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "q-1", metadata: { jobId: "quota-a" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect(first.result).toBeTruthy();
+      const second = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "message/send",
+        params: { message: { role: "user", messageId: "q-2", metadata: { jobId: "quota-b" }, parts: [{ type: "text", text: "go" }] } },
+      });
+      expect(second.error?.code).toBe(-32005);
+      expect(second.error?.message ?? "").toContain("global");
+    } finally {
+      if (previous === undefined) delete process.env.PULSE_A2A_GLOBAL_PER_HOUR;
+      else process.env.PULSE_A2A_GLOBAL_PER_HOUR = previous;
+      await handle.stop();
+    }
+  });
+
   test("message/send 异步完成，artifact 含摘要；同 messageId 幂等", async () => {
     const home = tempHome();
     const token = "a2a-token-1234567890";

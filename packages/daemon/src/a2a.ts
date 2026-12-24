@@ -41,18 +41,39 @@ export function taskView(store: Store, id: string): unknown | null {
 }
 
 export function buildAgentCard(ctx: A2AContext): unknown {
-  const skills = ctx.jobs()
-    .filter((job) => job.a2a === true && job.enabled)
-    .map((job) => ({
+  const jobs = ctx.jobs();
+  const byId = new Map(jobs.map((job) => [job.id, job]));
+  const exposures = ctx.store.listExposures();
+  const skills = exposures
+    .map((exposure) => {
+      const job = byId.get(exposure.jobId);
+      if (!job || job.enabled !== true || job.a2a !== true) return null;
+      return {
+        id: exposure.jobId,
+        name: job.name,
+        description: exposure.description ?? `Pulse job ${exposure.jobId}`,
+        tags: ["pulse", job.trigger.kind],
+        inputSchema: exposure.inputSchema ?? undefined,
+        outputSchema: exposure.outputSchema ?? undefined,
+      };
+    })
+    .filter((skill): skill is NonNullable<typeof skill> => skill !== null);
+  for (const job of jobs) {
+    if (job.a2a !== true || !job.enabled) continue;
+    if (skills.some((skill) => skill.id === job.id)) continue;
+    skills.push({
       id: job.id,
       name: job.name,
-      description: `Pulse job (${job.trigger.kind})`,
+      description: job.a2aSkill?.description ?? `Pulse job (${job.trigger.kind})`,
       tags: ["pulse", job.trigger.kind],
-    }));
+      inputSchema: job.a2aSkill?.inputSchema,
+      outputSchema: job.a2aSkill?.outputSchema,
+    });
+  }
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.2.0",
+    version: "2.3.0",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -99,6 +120,24 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
 
     const limit = job.a2aLimitPerHour ?? 30;
     const windowStart = Math.floor(ctx.now() / 3_600_000) * 3_600_000;
+    const globalLimitRaw = Number(process.env.PULSE_A2A_GLOBAL_PER_HOUR ?? "200");
+    const globalLimit = Number.isFinite(globalLimitRaw) && globalLimitRaw > 0 ? globalLimitRaw : 200;
+    const globalRate = ctx.store.bumpA2aWindow("__global__", windowStart, globalLimit);
+    if (!globalRate.allowed) {
+      ctx.log("warn", "a2a.global_rate_limited", { count: globalRate.count, limit: globalLimit, windowStart });
+      return {
+        status: 200,
+        payload: {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: -32005,
+            message: `global rate limited: ${globalRate.count}/${globalLimit} per hour`,
+            data: { retryAfterMs: Math.max(0, globalRate.resetAt - ctx.now()), resetAt: globalRate.resetAt },
+          },
+        },
+      };
+    }
     const rate = ctx.store.bumpA2aWindow(job.id, windowStart, limit);
     if (!rate.allowed) {
       ctx.log("warn", "a2a.rate_limited", { jobId: job.id, count: rate.count, limit, windowStart });

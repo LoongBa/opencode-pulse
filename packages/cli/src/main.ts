@@ -25,6 +25,7 @@ import {
   createJobFromTemplate,
   collectDriverBinaries,
   pruneMissingJobs,
+  syncExposures,
   listTemplates,
   exportJobs,
   importJobs,
@@ -57,7 +58,9 @@ function loadJobs(): { jobs: PulseJob[]; errors: Array<{ path: string; errors: s
 
 function loadJobsReconciled(store: Store): { jobs: PulseJob[]; errors: Array<{ path: string; errors: string[] }> } {
   pruneMissingJobs(store, [REPO_JOBS_DIR, JOBS_DIR], log);
-  return loadJobs();
+  const result = loadJobs();
+  syncExposures(store, result.jobs, Date.now());
+  return result;
 }
 
 function sync(jobs: PulseJob[], store: Store, now: number): void {
@@ -338,6 +341,8 @@ async function cmdMaintenance(rest: string[], store: Store, now: number): Promis
     const orphanMs = (Number.isFinite(days) && days > 0 ? days : 30) * 86_400_000;
     runs += store.pruneOrphanRuns(now, orphanMs);
     notifications += store.pruneOrphanNotifications(now, orphanMs);
+    const a2aRemoved = store.pruneA2aTasks(now, orphanMs);
+    syncExposures(store, jobs, now);
     let vacuumed = "未执行";
     if (vacuum) {
       if (store.hasAnyActiveRuns()) {
@@ -353,7 +358,7 @@ async function cmdMaintenance(rest: string[], store: Store, now: number): Promis
     }
     const after = sizeOf();
     process.stdout.write(
-      `清理 runs=${runs} notifications=${notifications}；体积 ${(before / 1024 / 1024).toFixed(2)}MB → ${(after / 1024 / 1024).toFixed(2)}MB；VACUUM：${vacuumed}\n`,
+      `清理 runs=${runs} notifications=${notifications} a2aTasks=${a2aRemoved}；体积 ${(before / 1024 / 1024).toFixed(2)}MB → ${(after / 1024 / 1024).toFixed(2)}MB；VACUUM：${vacuumed}\n`,
     );
     return 0;
   } finally {
@@ -702,6 +707,8 @@ async function cmdDoctor(_store: Store, now: number): Promise<number> {
         return `${Math.round((now - Number(value)) / 1000)}s 前`;
       };
       process.stdout.write(`心跳：${ageOf(heartbeat?.value)} · 调度：${ageOf(tick?.value)}\n`);
+      const doctorStats = db.statsSnapshot(now);
+      process.stdout.write(`A2A 任务：${doctorStats.a2aTasks}（working ${doctorStats.a2aWorking}）· 未 ACK 告警：${doctorStats.unackedCritical}\n`);
       const allRuns = db.listRecentRuns(200);
       const stale = allRuns.filter((run) => run.status === "running" && run.startedAt < now - 10 * 60_000).length;
       if (stale > 0) {

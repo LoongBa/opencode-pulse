@@ -134,6 +134,16 @@ const MIGRATIONS: string[] = [
     updated_at INTEGER NOT NULL
   );
   `,
+  `
+  CREATE TABLE IF NOT EXISTS exposures (
+    job_id TEXT PRIMARY KEY,
+    capability TEXT NOT NULL,
+    description TEXT,
+    input_schema TEXT,
+    output_schema TEXT,
+    updated_at INTEGER NOT NULL
+  );
+  `,
 ];
 
 interface JobRow {
@@ -928,6 +938,82 @@ export class Store {
     return { allowed: count <= limit, count, resetAt };
   }
 
+  upsertExposure(input: {
+    jobId: string;
+    capability: string;
+    description?: string;
+    inputSchema?: Record<string, unknown>;
+    outputSchema?: Record<string, unknown>;
+    now: number;
+  }): void {
+    this.db
+      .query(
+        `INSERT INTO exposures (job_id, capability, description, input_schema, output_schema, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(job_id) DO UPDATE SET capability = excluded.capability, description = excluded.description,
+           input_schema = excluded.input_schema, output_schema = excluded.output_schema, updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.jobId,
+        input.capability,
+        input.description ?? null,
+        input.inputSchema ? JSON.stringify(input.inputSchema) : null,
+        input.outputSchema ? JSON.stringify(input.outputSchema) : null,
+        input.now,
+      );
+  }
+
+  listExposures(): Array<{
+    jobId: string;
+    capability: string;
+    description: string | null;
+    inputSchema: Record<string, unknown> | null;
+    outputSchema: Record<string, unknown> | null;
+  }> {
+    const rows = this.db
+      .query("SELECT job_id AS jobId, capability, description, input_schema, output_schema FROM exposures ORDER BY job_id")
+      .all() as Array<{
+      jobId: string;
+      capability: string;
+      description: string | null;
+      input_schema: string | null;
+      output_schema: string | null;
+    }>;
+    return rows.map((row) => ({
+      jobId: row.jobId,
+      capability: row.capability,
+      description: row.description,
+      inputSchema: row.input_schema ? (JSON.parse(row.input_schema) as Record<string, unknown>) : null,
+      outputSchema: row.output_schema ? (JSON.parse(row.output_schema) as Record<string, unknown>) : null,
+    }));
+  }
+
+  deleteMissingExposures(keepJobIds: string[]): number {
+    if (keepJobIds.length === 0) {
+      return Number(this.db.query("DELETE FROM exposures").run().changes ?? 0);
+    }
+    const placeholders = keepJobIds.map(() => "?").join(",");
+    return Number(
+      this.db
+        .query(`DELETE FROM exposures WHERE job_id NOT IN (${placeholders})`)
+        .run(...keepJobIds).changes ?? 0,
+    );
+  }
+
+  pruneA2aTasks(now: number, retentionMs: number, activeIds: string[] = []): number {
+    const cutoff = now - retentionMs;
+    const rows = this.db
+      .query("SELECT id FROM a2a_tasks WHERE created_at < ? AND state != 'working'")
+      .all(cutoff) as Array<{ id: string }>;
+    let removed = 0;
+    for (const row of rows) {
+      if (activeIds.includes(row.id)) continue;
+      const result = this.db.query("DELETE FROM a2a_tasks WHERE id = ?").run(row.id);
+      removed += Number(result.changes ?? 0);
+    }
+    return removed;
+  }
+
   statsSnapshot(now: number): {
     jobsByStatus: Record<string, number>;
     runs24hByStatus: Record<string, number>;
@@ -935,6 +1021,8 @@ export class Store {
     todayTokens: number;
     notificationsTotal: number;
     runsTotal: number;
+    a2aTasks: number;
+    a2aWorking: number;
   } {
     const jobRows = this.db.query("SELECT status, COUNT(*) AS total FROM jobs GROUP BY status").all() as Array<{
       status: string;
@@ -957,6 +1045,10 @@ export class Store {
       .get(now - 24 * 3_600_000) as { total: number } | null;
     const notifications = this.db.query("SELECT COUNT(*) AS total FROM notifications").get() as { total: number } | null;
     const runsTotal = this.db.query("SELECT COUNT(*) AS total FROM runs").get() as { total: number } | null;
+    const a2aTasks = this.db.query("SELECT COUNT(*) AS total FROM a2a_tasks").get() as { total: number } | null;
+    const a2aWorking = this.db
+      .query("SELECT COUNT(*) AS total FROM a2a_tasks WHERE state = 'working'")
+      .get() as { total: number } | null;
     return {
       jobsByStatus,
       runs24hByStatus,
@@ -964,6 +1056,8 @@ export class Store {
       todayTokens: todayTokens?.total ?? 0,
       notificationsTotal: notifications?.total ?? 0,
       runsTotal: runsTotal?.total ?? 0,
+      a2aTasks: a2aTasks?.total ?? 0,
+      a2aWorking: a2aWorking?.total ?? 0,
     };
   }
 

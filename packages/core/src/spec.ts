@@ -330,6 +330,28 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   const overlap = asString(triggerRaw?.overlap) ?? "skip";
   const workspaceRaw = asString(input.workspace) ?? "repo";
   const a2aEnabled = asBoolean(input.a2a) ?? false;
+  let normalizedSkill: PulseJob["a2aSkill"];
+  if (input.a2aSkill !== undefined) {
+    if (!isRecord(input.a2aSkill)) {
+      errors.push("a2aSkill 必须是对象");
+    } else {
+      const skill: NonNullable<PulseJob["a2aSkill"]> = {};
+      const description = asString(input.a2aSkill.description);
+      if (description) skill.description = description;
+      if (input.a2aSkill.inputSchema !== undefined) {
+        if (!isRecord(input.a2aSkill.inputSchema)) errors.push("a2aSkill.inputSchema 必须是对象");
+        else skill.inputSchema = input.a2aSkill.inputSchema as Record<string, unknown>;
+      }
+      if (input.a2aSkill.outputSchema !== undefined) {
+        if (!isRecord(input.a2aSkill.outputSchema)) errors.push("a2aSkill.outputSchema 必须是对象");
+        else skill.outputSchema = input.a2aSkill.outputSchema as Record<string, unknown>;
+      }
+      normalizedSkill = skill;
+    }
+  }
+  if (normalizedSkill && !a2aEnabled) {
+    errors.push("a2aSkill 仅在 a2a=true 时有意义");
+  }
   const a2aLimitPerHour = asNumber(input.a2aLimitPerHour);
   if (a2aLimitPerHour !== undefined && (!Number.isInteger(a2aLimitPerHour) || a2aLimitPerHour < 1 || a2aLimitPerHour > 600)) {
     errors.push("a2aLimitPerHour 必须是 1-600 的整数");
@@ -518,6 +540,7 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     driverCommand,
     a2a: a2aEnabled,
     a2aLimitPerHour,
+    a2aSkill: normalizedSkill,
     trigger: {
       kind: kind as TriggerKind,
       cron: cronExpr,

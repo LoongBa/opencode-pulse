@@ -1,5 +1,7 @@
-import { existsSync } from "node:fs";
 import type { Store } from "./store.ts";
+import type { PulseJob } from "./types.ts";
+
+import { existsSync } from "node:fs";
 import type { LogFn } from "./types.ts";
 
 export interface ReconcileResult {
@@ -32,4 +34,21 @@ export function pruneMissingJobs(store: Store, scopeDirs: string[], log: LogFn):
     log("warn", "jobs.reconcile_skipped_active", { jobs: result.skippedActive });
   }
   return result;
+}
+
+export function syncExposures(store: Store, jobs: PulseJob[], now: number): void {
+  const keep: string[] = [];
+  for (const job of jobs) {
+    if (job.a2a !== true) continue;
+    keep.push(job.id);
+    store.upsertExposure({
+      jobId: job.id,
+      capability: job.id,
+      description: job.a2aSkill?.description ?? `Pulse job ${job.id}`,
+      inputSchema: job.a2aSkill?.inputSchema,
+      outputSchema: job.a2aSkill?.outputSchema,
+      now,
+    });
+  }
+  store.deleteMissingExposures(keep);
 }
