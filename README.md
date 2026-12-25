@@ -12,7 +12,7 @@
 | 分支 / 版本 | 内容 | 状态 |
 | --- | --- | --- |
 | `master` · **v1.4.0** | 内核闭环、时区/DST、整轮重试、用量、常驻 `pulsed`、事件、通知治理、worktree 隔离、模板与导入导出、配置对账与维护 | 稳定线（tag：`v1.2.2` / `v1.3.1` / `v1.4.0`） |
-| `V2` · **v2.5.0** | 多宿主 Driver、MCP stdio、worktree PR/merge、mcp 事件、A2A 子集、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
+| `V2` · **v2.6.0** | 多宿主 Driver、MCP stdio、worktree PR/merge、mcp 事件、A2A 子集、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
 
 > 发版纪律（ADR14）：能力扩展走次版本，只有引入第二宿主或对外 MCP/A2A 才升主版本。
 > ADR15 准入门槛：真实第二宿主（DSH/Claude）、真实 MCP 客户端、真实 PR 各跑通一次，才可宣称稳定 `2.x`。
@@ -92,7 +92,7 @@ pulse mcp                               # stdio MCP 服务（V2，需 daemon 运
 
 **治理**：grants（shell/network 白名单）、预算（job/repo/global）、连续失败熔断、DLQ、通知治理（去重/免打扰/升级/ACK 提醒/digest）、存储即脱敏。
 
-**协议面（V2）**：MCP stdio（换行 JSON-RPC，5 工具，`isError`）；A2A 子集（agent card + `a2aSkill`、`message/send` 幂等、`message/stream` SSE、完成回调（白名单+HMAC）、`tasks/get|cancel`、per-job/全局配额、任务保留）。
+**协议面（V2）**：MCP stdio（换行 JSON-RPC，5 工具，`isError`）；A2A 子集（agent card + `a2aSkill`、`message/send` 幂等、`message/stream` SSE、完成回调（白名单+HMAC）、调用方 ACL（`a2aCallers`）、`tasks/get|cancel`、per-job/全局配额、任务保留）。
 
 ## 包
 
@@ -109,7 +109,7 @@ pulse mcp                               # stdio MCP 服务（V2，需 daemon 运
 
 - **三元正交**：触发 × 执行 × 交付；Loop 是「短周期触发 + 门禁步骤」的组合。
 - **单实例内核 + 双向薄适配**：`pulsed` 单进程调度；Inbound（CLI/MCP/A2A/OC 薄壳）与 Outbound（Driver）都只是适配层。
-- **单一真相源**：任务定义 = YAML；运行状态 = SQLite（迁移 v1–v6）；YAML 删除按 `source_path` 作用域对账。
+- **单一真相源**：任务定义 = YAML；运行状态 = SQLite（迁移 v1–v9）；YAML 删除按 `source_path` 作用域对账。
 - **失败诚实**：任何失败/超时/中断只记 `failed|timeout|canceled|skipped`，不伪造成功。
 
 ## 安全
@@ -117,13 +117,14 @@ pulse mcp                               # stdio MCP 服务（V2，需 daemon 运
 - 控制面只绑 `127.0.0.1`，token（`PULSE_HOME/token`）恒定时间比较；A2A agent card 环回免 token。
 - `a2a=true` 必须显式 grants 白名单；MCP/A2A 调用经 daemon 同一护栏。
 - 日志/通知/steps/artifacts/导入导出全链路脱敏；`--raw` 拒绝写入 git 工作树。
+- A2A 调用方 ACL：`a2aCallers` 按 token 身份校验；调用方 token 经 `PULSE_A2A_TOKENS="agent-a:tokA,agent-b:tokB"` 配置；daemon token 视为 `owner`，owner 始终允许。
 - A2A 完成回调默认禁用；启用需 `PULSE_A2A_CALLBACK_ALLOWLIST`，建议同时设 `PULSE_A2A_CALLBACK_SECRET`（HMAC 签名）。
 
 ## 工程
 
 - CI（`.github/workflows/ci.yml`）：bun 1.4.5 → `check:encoding` → `typecheck` → `test`。
 - 编码门禁：`bun run check:encoding`（BOM 硬错 / 混合行尾）。
-- 迁移：`schema_migrations` v1–v6（jobs/runs/steps/kv/leases → notifications → runs.slot → notifications.summary → jobs.paused_reason → a2a_tasks）。
+- 迁移：`schema_migrations` v1–v9（jobs/runs/steps/kv/leases → notifications → runs.slot → notifications.summary → jobs.paused_reason → a2a_tasks → exposures → a2a_tasks.callback_url → exposures.allowed_callers）。
 
 ## 文档
 

@@ -227,7 +227,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
   const scheduler = new Scheduler({ store, deps, jobs: initialJobs, tickMs: options.tickMs ?? 30_000 });
   const a2aControllers = new Map<string, AbortController>();
   let boundPort: number = options.port ?? 0;
-  const a2aContext = (): A2AContext => ({
+  const a2aTokenMap = new Map<string, string>();
+  for (const entry of (process.env.PULSE_A2A_TOKENS ?? "").split(",")) {
+    const separator = entry.indexOf(":");
+    const name = separator > 0 ? entry.slice(0, separator).trim() : "";
+    const secret = separator > 0 ? entry.slice(separator + 1).trim() : "";
+    if (!name || !secret) {
+      if (entry.trim()) log("warn", "a2a.token_entry_invalid", { reason: "name or secret missing" });
+      continue;
+    }
+    if (name === "owner") {
+      log("warn", "a2a.token_entry_invalid", { reason: "owner is reserved" });
+      continue;
+    }
+    a2aTokenMap.set(createHash("sha256").update(secret).digest("hex"), name);
+  }
+  const a2aContext = (caller?: string): A2AContext => ({
     jobs: loadJobs,
     store,
     scheduler,
@@ -236,6 +251,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     controllers: a2aControllers,
     baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${boundPort}`,
     fetchImpl: options.a2aFetch,
+    caller,
   });
   const watchers = new Map<string, { signature: string; close: () => void; degraded: boolean }>();
 
@@ -358,13 +374,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     };
   };
 
-  const authorized = (req: Request): boolean => {
+  const resolveCaller = (req: Request): string | null => {
     const direct = req.headers.get("x-pulse-token");
-    if (direct && matches(direct)) return true;
-    const auth = req.headers.get("authorization");
-    if (auth?.startsWith("Bearer ") && matches(auth.slice(7))) return true;
-    return false;
+    const bearer = req.headers.get("authorization")?.startsWith("Bearer ")
+      ? (req.headers.get("authorization") ?? "").slice(7)
+      : null;
+    for (const tokenValue of [direct, bearer]) {
+      if (!tokenValue) continue;
+      if (matches(tokenValue)) return "owner";
+      const hashed = createHash("sha256").update(tokenValue).digest("hex");
+      const caller = a2aTokenMap.get(hashed);
+      if (caller) return caller;
+    }
+    return null;
   };
+  const authorized = (req: Request): boolean => resolveCaller(req) !== null;
 
   const server = Bun.serve({
     port: options.port ?? 0,
@@ -377,7 +401,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.5.0",
+          version: "2.6.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -393,10 +417,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       if (pathname === "/a2a" && req.method === "POST") {
         const body = await req.json().catch(() => null);
         const method = (body as { method?: string } | null)?.method;
+        const caller = resolveCaller(req);
+        if (!caller) return json({ ok: false, error: "unauthorized" }, 401);
         if (method === "message/stream") {
-          return handleA2aStream(body, a2aContext(), req.signal);
+          return handleA2aStream(body, a2aContext(caller), req.signal);
         }
-        const response = await handleA2A(body, a2aContext());
+        const response = await handleA2A(body, a2aContext(caller));
         return json(response.payload, response.status);
       }
       if (pathname === "/" && req.method === "GET") {

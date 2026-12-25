@@ -352,6 +352,14 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   if (normalizedSkill && !a2aEnabled) {
     errors.push("a2aSkill 仅在 a2a=true 时有意义");
   }
+  let a2aCallers = asStringArray(input.a2aCallers);
+  if (input.a2aCallers !== undefined && a2aCallers === undefined) {
+    errors.push("a2aCallers 必须是字符串数组");
+  }
+  if (a2aCallers) {
+    if (a2aCallers.some((caller) => caller.trim() === "")) errors.push("a2aCallers 不能包含空字符串");
+    if (!a2aEnabled) errors.push("a2aCallers 仅在 a2a=true 时有意义");
+  }
   const a2aLimitPerHour = asNumber(input.a2aLimitPerHour);
   if (a2aLimitPerHour !== undefined && (!Number.isInteger(a2aLimitPerHour) || a2aLimitPerHour < 1 || a2aLimitPerHour > 600)) {
     errors.push("a2aLimitPerHour 必须是 1-600 的整数");
@@ -540,6 +548,7 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
     driverCommand,
     a2a: a2aEnabled,
     a2aLimitPerHour,
+    a2aCallers,
     a2aSkill: normalizedSkill,
     trigger: {
       kind: kind as TriggerKind,

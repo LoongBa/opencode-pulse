@@ -14,6 +14,7 @@ describe("v2.4.3 maintenance 对账顺序", () => {
       id: "maint-job",
       name: "maint-job",
       a2a: true,
+      a2aCallers: ["agent-a"],
       grants: { shell: [{ command: "echo *" }] },
       trigger: { kind: "manual", catchUp: false, overlap: "skip" },
       pipeline: [{ id: "run", runner: "builtin", command: "echo ok", timeoutSec: 5 }],
@@ -25,7 +26,9 @@ describe("v2.4.3 maintenance 对账顺序", () => {
     const path = saveJobFile(dir, result.job!);
     store.upsertJob({ ...result.job!, sourcePath: path }, "spec", null, 0);
     syncExposures(store, [result.job!], 1000);
-    expect(store.listExposures().length).toBe(1);
+    const exposures = store.listExposures();
+    expect(exposures.length).toBe(1);
+    expect(exposures[0]?.allowedCallers).toEqual(["agent-a"]);
 
     rmSync(path);
     pruneMissingJobs(store, [dir], () => {});

@@ -47,6 +47,7 @@ export function syncExposures(store: Store, jobs: PulseJob[], now: number): void
       description: job.a2aSkill?.description ?? `Pulse job ${job.id}`,
       inputSchema: job.a2aSkill?.inputSchema,
       outputSchema: job.a2aSkill?.outputSchema,
+      allowedCallers: job.a2aCallers,
       now,
     });
   }

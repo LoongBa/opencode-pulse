@@ -826,6 +826,83 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
   });
 });
 
+describe("v2.6.0 A2A 调用方 ACL", () => {
+  const sendAs = async (baseUrl: string, token: string, messageId: string, jobId: string) => {
+    const response = await fetch(`${baseUrl}/a2a`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pulse-token": token },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: { message: { role: "user", messageId, metadata: { jobId }, parts: [{ type: "text", text: "go" }] } },
+      }),
+    });
+    return { status: response.status, body: (await response.json()) as { result?: unknown; error?: { code: number } } };
+  };
+
+  test("a2aCallers 白名单：agent-a 允许，agent-b 拒绝，未知 token 401", async () => {
+    const home = tempHome();
+    const ownerToken = "owner-token-1234567890";
+    const agentA = "agent-a-token-1234567890";
+    const agentB = "agent-b-token-1234567890";
+    const restricted = validateJob({
+      specVersion: 1,
+      id: "restricted-job",
+      name: "restricted-job",
+      a2a: true,
+      a2aCallers: ["agent-a"],
+      grants: { shell: [{ command: "echo *" }] },
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo ok", timeoutSec: 10 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    const open = validateJob({
+      specVersion: 1,
+      id: "open-job",
+      name: "open-job",
+      a2a: true,
+      grants: { shell: [{ command: "echo *" }] },
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo open", timeoutSec: 10 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    if (restricted.job) saveJobFile(join(home, "jobs"), restricted.job);
+    if (open.job) saveJobFile(join(home, "jobs"), open.job);
+    const previous = process.env.PULSE_A2A_TOKENS;
+    process.env.PULSE_A2A_TOKENS = `agent-a:${agentA},agent-b:${agentB}`;
+    const handle = await startDaemon({ home, port: 0, tokenOverride: ownerToken, tickMs: 10_000_000, log: () => {} });
+    try {
+      const allowed = await sendAs(handle.baseUrl, agentA, "acl-a-1", "restricted-job");
+      expect(allowed.status).toBe(200);
+      expect(allowed.body.result).toBeTruthy();
+
+      const denied = await sendAs(handle.baseUrl, agentB, "acl-b-1", "restricted-job");
+      expect(denied.status).toBe(200);
+      expect(denied.body.error?.code).toBe(-32004);
+      expect(handle.store.findA2aTaskByMessageId("restricted-job", "acl-b-1")).toBeNull();
+
+      const unknown = await sendAs(handle.baseUrl, "nope-token-1234567890", "acl-x-1", "restricted-job");
+      expect(unknown.status).toBe(401);
+
+      const openAllowed = await sendAs(handle.baseUrl, agentB, "acl-b-2", "open-job");
+      expect(openAllowed.body.result).toBeTruthy();
+
+      const ownerAllowed = await sendAs(handle.baseUrl, ownerToken, "acl-owner-1", "restricted-job");
+      expect(ownerAllowed.body.result).toBeTruthy();
+      expect(handle.store.listRuns("restricted-job", 5).length).toBe(2);
+    } finally {
+      if (previous === undefined) delete process.env.PULSE_A2A_TOKENS;
+      else process.env.PULSE_A2A_TOKENS = previous;
+      await handle.stop();
+    }
+  });
+});
+
 describe("v2.3.4 /status 与 /stats 口径一致", () => {
   test("summary 与 stats 的计数相同，且 stats 含 exposuresTotal", async () => {
     const home = tempHome();

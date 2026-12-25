@@ -188,6 +188,7 @@ retention: { history: 30d, artifacts: 7d }
 | **V-23** 流式 | `message/stream`（同参数） | `text/event-stream`，先 `working` 后 `completed` 并结束 | `curl -N` 输出 |
 | **V-24** 取消与配额 | 长任务 `tasks/cancel`；连续调用触发 `a2aLimitPerHour`（默认 30；小时桶，验证时用全新 `PULSE_HOME` 或调高上限） | cancel 后 `canceled` 且不被后台覆盖；超限 `-32005` | JSON |
 | **V-28** 完成回调 | 设 `PULSE_A2A_CALLBACK_ALLOWLIST=127.0.0.1`、`PULSE_A2A_CALLBACK_SECRET=test`；`message/send` 带 `metadata.callbackUrl=http://127.0.0.1:<端口>/hook` | 回调收到 `{event:"a2a.task",...}`，头含 `x-pulse-signature: sha256=…`；白名单外 URL 在 send 阶段 `-32602` | 接收端日志 + JSON |
+| **V-29** 调用方 ACL | 任务设 `a2aCallers: [agent-a]`；设 `PULSE_A2A_TOKENS="agent-a:tokA,agent-b:tokB"`；分别用 `tokA`、`tokB`、未知 token 调 `message/send` | `tokA` 正常建任务；`tokB` 返回 `-32004` 且不建 task、不扣配额；未知 token 401；daemon token（owner）始终允许 | 三次 JSON + `pulse status` |
 
 ### 宿主与工程
 

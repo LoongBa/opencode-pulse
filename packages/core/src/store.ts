@@ -147,6 +147,9 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE a2a_tasks ADD COLUMN callback_url TEXT;
   `,
+  `
+  ALTER TABLE exposures ADD COLUMN allowed_callers TEXT;
+  `,
 ];
 
 interface JobRow {
@@ -247,6 +250,17 @@ function toStepRecord(row: StepRow): StepRecord {
     stdoutRef: row.stdout_ref ?? undefined,
     stderrRef: row.stderr_ref ?? undefined,
   };
+}
+
+function parseStringArrayColumn(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string");
+  } catch {
+    return [];
+  }
 }
 
 export class Store {
@@ -984,14 +998,16 @@ export class Store {
     description?: string;
     inputSchema?: Record<string, unknown>;
     outputSchema?: Record<string, unknown>;
+    allowedCallers?: string[];
     now: number;
   }): void {
     this.db
       .query(
-        `INSERT INTO exposures (job_id, capability, description, input_schema, output_schema, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO exposures (job_id, capability, description, input_schema, output_schema, allowed_callers, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(job_id) DO UPDATE SET capability = excluded.capability, description = excluded.description,
-           input_schema = excluded.input_schema, output_schema = excluded.output_schema, updated_at = excluded.updated_at`,
+           input_schema = excluded.input_schema, output_schema = excluded.output_schema,
+           allowed_callers = excluded.allowed_callers, updated_at = excluded.updated_at`,
       )
       .run(
         input.jobId,
@@ -999,25 +1015,29 @@ export class Store {
         input.description ?? null,
         input.inputSchema ? JSON.stringify(input.inputSchema) : null,
         input.outputSchema ? JSON.stringify(input.outputSchema) : null,
+        input.allowedCallers ? JSON.stringify(input.allowedCallers) : null,
         input.now,
       );
   }
-
   listExposures(): Array<{
     jobId: string;
     capability: string;
     description: string | null;
     inputSchema: Record<string, unknown> | null;
     outputSchema: Record<string, unknown> | null;
+    allowedCallers: string[];
   }> {
     const rows = this.db
-      .query("SELECT job_id AS jobId, capability, description, input_schema, output_schema FROM exposures ORDER BY job_id")
+      .query(
+        "SELECT job_id AS jobId, capability, description, input_schema, output_schema, allowed_callers FROM exposures ORDER BY job_id",
+      )
       .all() as Array<{
       jobId: string;
       capability: string;
       description: string | null;
       input_schema: string | null;
       output_schema: string | null;
+      allowed_callers: string | null;
     }>;
     return rows.map((row) => ({
       jobId: row.jobId,
@@ -1025,6 +1045,7 @@ export class Store {
       description: row.description,
       inputSchema: row.input_schema ? (JSON.parse(row.input_schema) as Record<string, unknown>) : null,
       outputSchema: row.output_schema ? (JSON.parse(row.output_schema) as Record<string, unknown>) : null,
+      allowedCallers: parseStringArrayColumn(row.allowed_callers),
     }));
   }
 

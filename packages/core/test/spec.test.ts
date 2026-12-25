@@ -73,6 +73,21 @@ describe("规格校验", () => {
     expect(result.errors.join()).toContain("裸通配");
   });
 
+  test("a2aCallers 校验", () => {
+    const grants = { shell: [{ command: "echo *" }] };
+    const empty = validateJob(baseRaw({ a2a: true, grants, a2aCallers: [""] }));
+    expect(empty.ok).toBe(false);
+    expect(empty.errors.join()).toContain("a2aCallers 不能包含空字符串");
+
+    const nonA2a = validateJob(baseRaw({ a2aCallers: ["agent-a"] }));
+    expect(nonA2a.ok).toBe(false);
+    expect(nonA2a.errors.join()).toContain("a2aCallers 仅在 a2a=true 时有意义");
+
+    const badType = validateJob(baseRaw({ a2a: true, grants, a2aCallers: "agent-a" }));
+    expect(badType.ok).toBe(false);
+    expect(badType.errors.join()).toContain("a2aCallers 必须是字符串数组");
+  });
+
   test("webhook 渠道必须有 webhook 配置", () => {
     const result = validateJob(baseRaw({ delivery: { silentOnNoop: true, channels: ["webhook"] } }));
     expect(result.ok).toBe(false);

@@ -11,6 +11,7 @@ export interface A2AContext {
   controllers: Map<string, AbortController>;
   baseUrl: string;
   fetchImpl?: typeof fetch;
+  caller?: string;
 }
 
 interface JsonRpcBody {
@@ -74,7 +75,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.5.0",
+    version: "2.6.0",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -164,6 +165,12 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
   if (!job) return { ok: false, error: { code: -32602, message: `Unknown job: ${jobId}` } };
   if (job.a2a !== true) return { ok: false, error: { code: -32004, message: `Job not exposed via A2A: ${jobId}` } };
   if (!job.enabled) return { ok: false, error: { code: -32004, message: `Job disabled: ${jobId}` } };
+  const caller = ctx.caller ?? "owner";
+  const allowedCallers = job.a2aCallers ?? [];
+  if (allowedCallers.length > 0 && caller !== "owner" && !allowedCallers.includes(caller)) {
+    ctx.log("warn", "a2a.caller_denied", { jobId, caller });
+    return { ok: false, error: { code: -32004, message: `caller not allowed: ${caller}` } };
+  }
 
   const existing = ctx.store.findA2aTaskByMessageId(job.id, messageId);
   if (existing) return { ok: true, taskId: existing.id };
@@ -221,7 +228,7 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
           runId: outcome?.runId,
           now: ctx.now(),
         });
-        ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId });
+        ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId, caller: ctx.caller ?? "owner" });
       }
     } catch (error) {
       ctx.store.updateA2aTask(taskId, {
