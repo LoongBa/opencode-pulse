@@ -725,6 +725,82 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
     }
   });
 
+  test("A2A 完成回调：白名单 + HMAC 签名（Y-05）", async () => {
+    const home = tempHome();
+    const token = "a2a-token-1234567890";
+    const job = a2aJob("callback-job", true, "echo cb");
+    if (job.job) saveJobFile(join(home, "jobs"), job.job);
+    const calls: Array<{ url: string; headers: Record<string, string>; body: string }> = [];
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      calls.push({
+        url: String(url),
+        headers: (init?.headers ?? {}) as Record<string, string>,
+        body: String(init?.body ?? ""),
+      });
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
+    const previousAllow = process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+    const previousSecret = process.env.PULSE_A2A_CALLBACK_SECRET;
+    process.env.PULSE_A2A_CALLBACK_ALLOWLIST = "127.0.0.1,hooks.example.com";
+    process.env.PULSE_A2A_CALLBACK_SECRET = "test-secret";
+    const handle = await startDaemon({
+      home,
+      port: 0,
+      tokenOverride: token,
+      tickMs: 10_000_000,
+      a2aFetch: fakeFetch,
+      log: () => {},
+    });
+    try {
+      const send = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "message/send",
+        params: {
+          message: {
+            role: "user",
+            messageId: "cb-1",
+            metadata: { jobId: "callback-job", callbackUrl: "http://127.0.0.1:9999/hook" },
+            parts: [{ type: "text", text: "go" }],
+          },
+        },
+      });
+      const taskId = (send.result as { id?: string } | undefined)?.id ?? "";
+      expect(taskId).toBeTruthy();
+      for (let i = 0; i < 40; i++) {
+        const poll = await rpc(handle.baseUrl, token, { jsonrpc: "2.0", id: 9, method: "tasks/get", params: { id: taskId } });
+        const state = (poll.result as { status?: { state?: string } } | undefined)?.status?.state;
+        if (state === "completed") break;
+        await Bun.sleep(50);
+      }
+      await Bun.sleep(200);
+      expect(calls.length).toBe(1);
+      expect(calls[0]?.headers["x-pulse-signature"] ?? "").toStartWith("sha256=");
+      expect(calls[0]?.body).toContain("a2a.task");
+
+      const rejected = await rpc(handle.baseUrl, token, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "message/send",
+        params: {
+          message: {
+            role: "user",
+            messageId: "cb-2",
+            metadata: { jobId: "callback-job", callbackUrl: "https://evil.example.org/hook" },
+            parts: [{ type: "text", text: "go" }],
+          },
+        },
+      });
+      expect(rejected.error?.code).toBe(-32602);
+    } finally {
+      if (previousAllow === undefined) delete process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+      else process.env.PULSE_A2A_CALLBACK_ALLOWLIST = previousAllow;
+      if (previousSecret === undefined) delete process.env.PULSE_A2A_CALLBACK_SECRET;
+      else process.env.PULSE_A2A_CALLBACK_SECRET = previousSecret;
+      await handle.stop();
+    }
+  });
+
   test("tasks/cancel 对运行中任务生效并落 canceled（R-03）", async () => {
     const home = tempHome();
     const token = "a2a-token-1234567890";

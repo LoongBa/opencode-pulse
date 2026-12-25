@@ -45,6 +45,7 @@ export interface DaemonOptions {
   llm?: LlmBridge;
   tickMs?: number;
   fsPollMs?: number;
+  a2aFetch?: typeof fetch;
   workdir?: () => string;
   tokenOverride?: string;
 }
@@ -234,6 +235,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     log,
     controllers: a2aControllers,
     baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${boundPort}`,
+    fetchImpl: options.a2aFetch,
   });
   const watchers = new Map<string, { signature: string; close: () => void; degraded: boolean }>();
 
@@ -375,7 +377,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.4.3",
+          version: "2.5.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,

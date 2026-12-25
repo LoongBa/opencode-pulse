@@ -1,6 +1,6 @@
 import type { LogFn, PulseJob, RunOutcome, Store } from "@pulse/core";
 import type { Scheduler } from "@pulse/core";
-import { createHash } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 
 export interface A2AContext {
   jobs: () => PulseJob[];
@@ -10,6 +10,7 @@ export interface A2AContext {
   log: LogFn;
   controllers: Map<string, AbortController>;
   baseUrl: string;
+  fetchImpl?: typeof fetch;
 }
 
 interface JsonRpcBody {
@@ -73,7 +74,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.4.3",
+    version: "2.5.0",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -86,6 +87,49 @@ function mapState(status: RunOutcome["status"]): string {
   if (status === "succeeded" || status === "noop") return "completed";
   if (status === "canceled") return "canceled";
   return "failed";
+}
+
+function callbackAllowed(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+    const allow = (process.env.PULSE_A2A_CALLBACK_ALLOWLIST ?? "")
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (allow.length === 0) return false;
+    return allow.includes(url.host) || allow.includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function deliverCallback(taskId: string, ctx: A2AContext): Promise<void> {
+  const task = ctx.store.getA2aTask(taskId);
+  if (!task?.callbackUrl) return;
+  const body = JSON.stringify({ event: "a2a.task", task: taskView(ctx.store, taskId) });
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  const secret = process.env.PULSE_A2A_CALLBACK_SECRET;
+  if (secret) {
+    headers["x-pulse-signature"] = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  }
+  const doFetch = ctx.fetchImpl ?? fetch;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await doFetch(task.callbackUrl, {
+        method: "POST",
+        headers,
+        body,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (response.ok) return;
+      ctx.log("warn", "a2a.callback_non_2xx", { taskId, status: response.status, attempt });
+    } catch (error) {
+      ctx.log("warn", "a2a.callback_error", { taskId, attempt, error: (error as Error).message });
+    }
+    await Bun.sleep(1000 * 2 ** attempt);
+  }
+  ctx.log("error", "a2a.callback_failed", { taskId, url: task.callbackUrl });
 }
 
 function taskIdFor(jobId: string, messageId: string): string {
@@ -109,6 +153,13 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
   const metadata = (message.metadata ?? params.metadata ?? {}) as Record<string, unknown>;
   const jobId = typeof metadata.jobId === "string" ? metadata.jobId : "";
   if (!jobId) return { ok: false, error: { code: -32602, message: "metadata.jobId 必填" } };
+  const callbackUrl = typeof metadata.callbackUrl === "string" ? metadata.callbackUrl : undefined;
+  if (callbackUrl && !callbackAllowed(callbackUrl)) {
+    return {
+      ok: false,
+      error: { code: -32602, message: "callbackUrl 不在白名单（PULSE_A2A_CALLBACK_ALLOWLIST）或协议非法" },
+    };
+  }
   const job = ctx.jobs().find((candidate) => candidate.id === jobId);
   if (!job) return { ok: false, error: { code: -32602, message: `Unknown job: ${jobId}` } };
   if (job.a2a !== true) return { ok: false, error: { code: -32004, message: `Job not exposed via A2A: ${jobId}` } };
@@ -144,7 +195,7 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
   const taskId = taskIdFor(job.id, messageId);
   const occurrenceId = `${job.id}:${taskId}`;
   const now = ctx.now();
-  ctx.store.createA2aTask({ id: taskId, messageId: `${job.id}|${messageId}`, jobId: job.id, occurrenceId, state: "working", now });
+  ctx.store.createA2aTask({ id: taskId, messageId: `${job.id}|${messageId}`, jobId: job.id, occurrenceId, state: "working", callbackUrl, now });
   const controller = new AbortController();
   ctx.controllers.set(taskId, controller);
   void (async () => {
@@ -181,6 +232,9 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
       ctx.log("warn", "a2a.task_error", { taskId, error: (error as Error).message });
     } finally {
       ctx.controllers.delete(taskId);
+      void deliverCallback(taskId, ctx).catch((error: unknown) => {
+        ctx.log("warn", "a2a.callback_dispatch_error", { taskId, error: (error as Error).message });
+      });
     }
   })();
   return { ok: true, taskId };

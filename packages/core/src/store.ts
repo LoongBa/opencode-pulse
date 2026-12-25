@@ -144,6 +144,9 @@ const MIGRATIONS: string[] = [
     updated_at INTEGER NOT NULL
   );
   `,
+  `
+  ALTER TABLE a2a_tasks ADD COLUMN callback_url TEXT;
+  `,
 ];
 
 interface JobRow {
@@ -826,12 +829,13 @@ export class Store {
     state: string;
     summary?: string;
     runId?: string;
+    callbackUrl?: string;
     now: number;
   }): void {
     this.db
       .query(
-        `INSERT INTO a2a_tasks (id, message_id, job_id, occurrence_id, state, summary, run_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO a2a_tasks (id, message_id, job_id, occurrence_id, state, summary, run_id, callback_url, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.id,
@@ -841,6 +845,7 @@ export class Store {
         input.state,
         input.summary ?? null,
         input.runId ?? null,
+        input.callbackUrl ?? null,
         input.now,
         input.now,
       );
@@ -871,13 +876,15 @@ export class Store {
     state: string;
     summary: string | null;
     runId: string | null;
+    callbackUrl: string | null;
     createdAt: number;
     updatedAt: number;
   } | null {
     const row = this.db
       .query(
         `SELECT id, message_id AS messageId, job_id AS jobId, occurrence_id AS occurrenceId,
-                state, summary, run_id AS runId, created_at AS createdAt, updated_at AS updatedAt
+                state, summary, run_id AS runId, callback_url AS callbackUrl,
+                created_at AS createdAt, updated_at AS updatedAt
          FROM a2a_tasks WHERE id = ?`,
       )
       .get(id) as
@@ -889,6 +896,7 @@ export class Store {
           state: string;
           summary: string | null;
           runId: string | null;
+          callbackUrl: string | null;
           createdAt: number;
           updatedAt: number;
         }
