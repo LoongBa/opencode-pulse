@@ -330,6 +330,7 @@ async function cmdMaintenance(rest: string[], store: Store, now: number): Promis
   try {
     const sizeOf = (): number => [DB_PATH, `${DB_PATH}-wal`, `${DB_PATH}-shm`].reduce((sum, path) => sum + fileSize(path), 0);
     const before = sizeOf();
+    pruneMissingJobs(store, [REPO_JOBS_DIR, JOBS_DIR], log);
     const { jobs } = loadJobs();
     let runs = 0;
     let notifications = 0;
