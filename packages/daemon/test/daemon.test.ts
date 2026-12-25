@@ -738,7 +738,7 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
         body: String(init?.body ?? ""),
       });
       return new Response("ok", { status: 200 });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const previousAllow = process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
     const previousSecret = process.env.PULSE_A2A_CALLBACK_SECRET;
     process.env.PULSE_A2A_CALLBACK_ALLOWLIST = "127.0.0.1,hooks.example.com";
@@ -773,9 +773,13 @@ describe("v2.1 A2A 子集（R-01…R-05）", () => {
         if (state === "completed") break;
         await Bun.sleep(50);
       }
-      await Bun.sleep(200);
+      for (let i = 0; i < 5 && calls.length === 0; i++) {
+        await handle.runDueCallbacksOnce();
+        await Bun.sleep(50);
+      }
       expect(calls.length).toBe(1);
       expect(calls[0]?.headers["x-pulse-signature"] ?? "").toStartWith("sha256=");
+      expect(calls[0]?.headers["Idempotency-Key"]).toBe(taskId);
       expect(calls[0]?.body).toContain("a2a.task");
 
       const rejected = await rpc(handle.baseUrl, token, {
@@ -1008,5 +1012,170 @@ describe("v2 OS 保活生成", () => {
     const command = buildWindowsCommand({ ...spec, platform: "win32" });
     expect(command).toContain("schtasks /Create");
     expect(command).toContain("OpenCodePulse");
+  });
+});
+
+describe("v2.7.0 A2A 回调持久队列与 job 级 ACL", () => {
+  const post = async (baseUrl: string, token: string, method: string, params: Record<string, unknown>) => {
+    const response = await fetch(`${baseUrl}/a2a`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-pulse-token": token },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    return (await response.json()) as { result?: unknown; error?: { code: number } };
+  };
+  const jobFor = (id: string, callers?: string[]) => {
+    const result = validateJob({
+      specVersion: 1,
+      id,
+      name: id,
+      a2a: true,
+      ...(callers ? { a2aCallers: callers } : {}),
+      grants: { shell: [{ command: "echo *" }] },
+      trigger: { kind: "manual", catchUp: false, overlap: "skip" },
+      pipeline: [{ id: "run", runner: "builtin", command: "echo ok", timeoutSec: 10 }],
+      guard: { maxConsecutiveFailures: 3 },
+      delivery: { silentOnNoop: true, channels: ["session_only"] },
+      retention: { history: "30d", artifacts: "7d" },
+    });
+    if (!result.job) throw new Error("job invalid");
+    return result.job;
+  };
+  const send = (baseUrl: string, token: string, jobId: string, messageId: string, callbackUrl?: string) =>
+    post(baseUrl, token, "message/send", {
+      message: {
+        role: "user",
+        messageId,
+        metadata: callbackUrl ? { jobId, callbackUrl } : { jobId },
+        parts: [{ type: "text", text: "go" }],
+      },
+    });
+  const waitState = async (baseUrl: string, token: string, taskId: string, target: string) => {
+    for (let i = 0; i < 40; i++) {
+      const poll = await post(baseUrl, token, "tasks/get", { id: taskId });
+      const state = (poll.result as { status?: { state?: string } } | undefined)?.status?.state;
+      if (state === target) return true;
+      await Bun.sleep(50);
+    }
+    return false;
+  };
+
+  test("CB-06 tasks/get|cancel 对非白名单 caller 返回 -32602", async () => {
+    const home = tempHome();
+    const owner = "owner-token-1234567890";
+    const agentA = "agent-a-token-1234567890";
+    const agentB = "agent-b-token-1234567890";
+    const job = jobFor("acl-task-job", ["agent-a"]);
+    saveJobFile(join(home, "jobs"), job);
+    const previous = process.env.PULSE_A2A_TOKENS;
+    process.env.PULSE_A2A_TOKENS = `agent-a:${agentA},agent-b:${agentB}`;
+    const handle = await startDaemon({ home, port: 0, tokenOverride: owner, tickMs: 10_000_000, log: () => {} });
+    try {
+      const sent = await send(handle.baseUrl, agentA, "acl-task-job", "acl-task-1");
+      const taskId = (sent.result as { id?: string } | undefined)?.id ?? "";
+      expect(taskId).toBeTruthy();
+      await waitState(handle.baseUrl, agentA, taskId, "completed");
+
+      const denied = await post(handle.baseUrl, agentB, "tasks/get", { id: taskId });
+      expect(denied.error?.code).toBe(-32602);
+      const deniedCancel = await post(handle.baseUrl, agentB, "tasks/cancel", { id: taskId });
+      expect(deniedCancel.error?.code).toBe(-32602);
+      const ownerGet = await post(handle.baseUrl, owner, "tasks/get", { id: taskId });
+      expect(ownerGet.result).toBeTruthy();
+      const agentGet = await post(handle.baseUrl, agentA, "tasks/get", { id: taskId });
+      expect(agentGet.result).toBeTruthy();
+
+      handle.store.createA2aTask({
+        id: "disabled-task",
+        messageId: "disabled-job|m1",
+        jobId: "disabled-job",
+        occurrenceId: "occ-disabled",
+        state: "working",
+        now: Date.now(),
+      });
+      const ownerDisabled = await post(handle.baseUrl, owner, "tasks/get", { id: "disabled-task" });
+      expect(ownerDisabled.result).toBeTruthy();
+      const agentDisabled = await post(handle.baseUrl, agentA, "tasks/get", { id: "disabled-task" });
+      expect(agentDisabled.error?.code).toBe(-32602);
+    } finally {
+      if (previous === undefined) delete process.env.PULSE_A2A_TOKENS;
+      else process.env.PULSE_A2A_TOKENS = previous;
+      await handle.stop();
+    }
+  });
+
+  test("CB-02 5xx 后重试成功且幂等头存在", async () => {
+    const home = tempHome();
+    const token = "callback-token-1234567890";
+    const job = jobFor("cb-retry-job");
+    saveJobFile(join(home, "jobs"), job);
+    const calls: Array<Record<string, string>> = [];
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      calls.push((init?.headers ?? {}) as Record<string, string>);
+      return new Response("x", { status: calls.length === 1 ? 503 : 200 });
+    }) as unknown as typeof fetch;
+    const previousAllow = process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+    process.env.PULSE_A2A_CALLBACK_ALLOWLIST = "127.0.0.1";
+    const handle = await startDaemon({
+      home,
+      port: 0,
+      tokenOverride: token,
+      tickMs: 10_000_000,
+      a2aFetch: fakeFetch,
+      log: () => {},
+    });
+    try {
+      const sent = await send(handle.baseUrl, token, "cb-retry-job", "cb-retry-1", "http://127.0.0.1:9999/hook");
+      const taskId = (sent.result as { id?: string } | undefined)?.id ?? "";
+      await waitState(handle.baseUrl, token, taskId, "completed");
+      expect(handle.store.getA2aCallback(taskId)?.state).toBe("pending");
+      await handle.runDueCallbacksOnce();
+      expect(handle.store.getA2aCallback(taskId)?.attempts).toBe(1);
+      expect(handle.store.getA2aCallback(taskId)?.state).toBe("pending");
+      await Bun.sleep(2100);
+      await handle.runDueCallbacksOnce();
+      expect(calls.length).toBe(2);
+      expect(calls[1]?.["Idempotency-Key"]).toBe(taskId);
+      expect(handle.store.getA2aCallback(taskId)?.state).toBe("delivered");
+    } finally {
+      if (previousAllow === undefined) delete process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+      else process.env.PULSE_A2A_CALLBACK_ALLOWLIST = previousAllow;
+      await handle.stop();
+    }
+  });
+
+  test("CB-08 白名单后置清空则不入网并标记失败", async () => {
+    const home = tempHome();
+    const token = "callback-token-0987654321";
+    const job = jobFor("cb-blocked-job");
+    saveJobFile(join(home, "jobs"), job);
+    const calls: number[] = [];
+    const fakeFetch = (async () => {
+      calls.push(1);
+      return new Response("ok", { status: 200 });
+    }) as unknown as typeof fetch;
+    const previousAllow = process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+    process.env.PULSE_A2A_CALLBACK_ALLOWLIST = "127.0.0.1";
+    const handle = await startDaemon({
+      home,
+      port: 0,
+      tokenOverride: token,
+      tickMs: 10_000_000,
+      a2aFetch: fakeFetch,
+      log: () => {},
+    });
+    try {
+      const sent = await send(handle.baseUrl, token, "cb-blocked-job", "cb-blocked-1", "http://127.0.0.1:9999/hook");
+      const taskId = (sent.result as { id?: string } | undefined)?.id ?? "";
+      await waitState(handle.baseUrl, token, taskId, "completed");
+      delete process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+      await handle.runDueCallbacksOnce();
+      expect(calls.length).toBe(0);
+      expect(handle.store.getA2aCallback(taskId)?.state).toBe("failed");
+    } finally {
+      if (previousAllow === undefined) delete process.env.PULSE_A2A_CALLBACK_ALLOWLIST;
+      else process.env.PULSE_A2A_CALLBACK_ALLOWLIST = previousAllow;
+      await handle.stop();
+    }
   });
 });

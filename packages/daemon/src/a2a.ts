@@ -1,3 +1,4 @@
+import { redactKnown } from "@pulse/core";
 import type { LogFn, PulseJob, RunOutcome, Store } from "@pulse/core";
 import type { Scheduler } from "@pulse/core";
 import { createHash, createHmac } from "node:crypto";
@@ -12,6 +13,8 @@ export interface A2AContext {
   baseUrl: string;
   fetchImpl?: typeof fetch;
   caller?: string;
+  secrets: string[];
+  callbackSignal?: AbortSignal;
 }
 
 interface JsonRpcBody {
@@ -75,7 +78,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.6.0",
+    version: "2.7.0",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],
@@ -105,32 +108,87 @@ function callbackAllowed(raw: string): boolean {
   }
 }
 
-async function deliverCallback(taskId: string, ctx: A2AContext): Promise<void> {
-  const task = ctx.store.getA2aTask(taskId);
-  if (!task?.callbackUrl) return;
-  const body = JSON.stringify({ event: "a2a.task", task: taskView(ctx.store, taskId) });
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  const secret = process.env.PULSE_A2A_CALLBACK_SECRET;
-  if (secret) {
-    headers["x-pulse-signature"] = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
-  }
-  const doFetch = ctx.fetchImpl ?? fetch;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const response = await doFetch(task.callbackUrl, {
-        method: "POST",
-        headers,
-        body,
-        signal: AbortSignal.timeout(5000),
-      });
-      if (response.ok) return;
-      ctx.log("warn", "a2a.callback_non_2xx", { taskId, status: response.status, attempt });
-    } catch (error) {
-      ctx.log("warn", "a2a.callback_error", { taskId, attempt, error: (error as Error).message });
+function callerAllowed(job: PulseJob | undefined, caller: string | undefined): boolean {
+  if (!caller || caller === "owner") return true;
+  if (!job || job.enabled === false) return false;
+  const allowed = job.a2aCallers ?? [];
+  if (allowed.length === 0) return true;
+  return allowed.includes(caller);
+}
+
+export async function runDueCallbacks(
+  ctx: A2AContext,
+  options: { limit?: number; concurrency?: number } = {},
+): Promise<number> {
+  const now = ctx.now();
+  const rows = ctx.store.claimDueCallbacks(now, options.limit ?? 30, 120_000);
+  const queue = [...rows];
+  let processed = 0;
+  const workers = Array.from({ length: Math.min(options.concurrency ?? 4, queue.length) }, async () => {
+    for (;;) {
+      const item = queue.shift();
+      if (!item) break;
+      const task = ctx.store.getA2aTask(item.taskId);
+      if (!task?.callbackUrl) {
+        ctx.store.markA2aCallbackFailure(item.taskId, 10, now, "task_missing", now);
+        ctx.log("warn", "a2a.callback_task_missing", { taskId: item.taskId });
+        continue;
+      }
+      if (!callbackAllowed(task.callbackUrl)) {
+        ctx.store.markA2aCallbackFailure(item.taskId, 10, now, "url_not_allowed", now);
+        ctx.log("warn", "a2a.callback_blocked", { taskId: item.taskId });
+        continue;
+      }
+      const body = JSON.stringify({ event: "a2a.task", task: taskView(ctx.store, item.taskId) });
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "Idempotency-Key": item.taskId,
+      };
+      const secret = process.env.PULSE_A2A_CALLBACK_SECRET;
+      if (secret) {
+        headers["x-pulse-signature"] = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+      }
+      const doFetch = ctx.fetchImpl ?? fetch;
+      const timeoutSignal = AbortSignal.timeout(5000);
+      const signal = ctx.callbackSignal ? AbortSignal.any([timeoutSignal, ctx.callbackSignal]) : timeoutSignal;
+      const attempts = item.attempts + 1;
+      try {
+        const response = await doFetch(task.callbackUrl, { method: "POST", headers, body, signal });
+        if (response.ok) {
+          ctx.store.markA2aCallbackDelivered(item.taskId, now);
+          processed += 1;
+          continue;
+        }
+        ctx.log("warn", "a2a.callback_non_2xx", { taskId: item.taskId, status: response.status, attempt: attempts });
+        const state = ctx.store.markA2aCallbackFailure(
+          item.taskId,
+          attempts,
+          now + Math.min(300_000, 1000 * 2 ** attempts),
+          `http_${response.status}`,
+          now,
+        );
+        if (state === "failed") ctx.log("error", "a2a.callback_failed", { taskId: item.taskId, attempts });
+      } catch (error) {
+        if (ctx.callbackSignal?.aborted) {
+          ctx.store.markA2aCallbackFailure(item.taskId, item.attempts, now, "aborted", now);
+          continue;
+        }
+        const message = redactKnown((error as Error).message, ctx.secrets).slice(0, 200);
+        ctx.log("warn", "a2a.callback_error", { taskId: item.taskId, attempt: attempts });
+        const state = ctx.store.markA2aCallbackFailure(
+          item.taskId,
+          attempts,
+          now + Math.min(300_000, 1000 * 2 ** attempts),
+          message,
+          now,
+        );
+        if (state === "failed") ctx.log("error", "a2a.callback_failed", { taskId: item.taskId, attempts });
+      }
+      processed += 1;
     }
-    await Bun.sleep(1000 * 2 ** attempt);
-  }
-  ctx.log("error", "a2a.callback_failed", { taskId, url: task.callbackUrl });
+  });
+  await Promise.all(workers);
+  return processed;
 }
 
 function taskIdFor(jobId: string, messageId: string): string {
@@ -212,26 +270,16 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
         signal: controller.signal,
         now,
       });
-      const current = ctx.store.getA2aTask(taskId);
       const state = outcome ? mapState(outcome.status) : "failed";
-      if (current && current.state !== "working") {
-        ctx.store.updateA2aTask(taskId, {
-          summary: outcome?.summary ?? current.summary ?? "interrupted",
-          runId: outcome?.runId ?? current.runId ?? undefined,
-          now: ctx.now(),
-        });
-        ctx.log("info", "a2a.task_finished_after_cancel", { taskId, keptState: current.state });
-      } else {
-        ctx.store.updateA2aTask(taskId, {
-          state,
-          summary: outcome?.summary ?? "admission_denied_or_no_outcome",
-          runId: outcome?.runId,
-          now: ctx.now(),
-        });
-        ctx.log("info", "a2a.task_finished", { taskId, state, runId: outcome?.runId, caller: ctx.caller ?? "owner" });
-      }
+      ctx.store.finalizeA2aTaskAndEnqueue(taskId, {
+        state,
+        summary: outcome?.summary ?? "admission_denied_or_no_outcome",
+        runId: outcome?.runId,
+        now: ctx.now(),
+      });
+      ctx.log("info", "a2a.task_finished", { taskId, runId: outcome?.runId, caller: ctx.caller ?? "owner" });
     } catch (error) {
-      ctx.store.updateA2aTask(taskId, {
+      ctx.store.finalizeA2aTaskAndEnqueue(taskId, {
         state: "failed",
         summary: (error as Error).message,
         now: ctx.now(),
@@ -239,9 +287,6 @@ function startTask(params: Record<string, unknown>, ctx: A2AContext): StartTaskO
       ctx.log("warn", "a2a.task_error", { taskId, error: (error as Error).message });
     } finally {
       ctx.controllers.delete(taskId);
-      void deliverCallback(taskId, ctx).catch((error: unknown) => {
-        ctx.log("warn", "a2a.callback_dispatch_error", { taskId, error: (error as Error).message });
-      });
     }
   })();
   return { ok: true, taskId };
@@ -266,9 +311,13 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
   if (request.method === "tasks/get") {
     const taskId = typeof params.id === "string" ? params.id : "";
     if (!taskId) return rpcError(id, -32602, "id 必填");
-    const view = taskView(ctx.store, taskId);
-    if (!view) return rpcError(id, -32602, `Unknown task: ${taskId}`);
-    return rpcResult(id, view);
+    const task = ctx.store.getA2aTask(taskId);
+    if (!task) return rpcError(id, -32602, `Unknown task: ${taskId}`);
+    const job = ctx.jobs().find((item) => item.id === task.jobId);
+    if (!callerAllowed(job, ctx.caller)) {
+      return rpcError(id, -32602, `Unknown task: ${taskId}`);
+    }
+    return rpcResult(id, taskView(ctx.store, taskId));
   }
 
   if (request.method === "tasks/cancel") {
@@ -276,10 +325,14 @@ export async function handleA2A(body: unknown, ctx: A2AContext): Promise<{ statu
     if (!taskId) return rpcError(id, -32602, "id 必填");
     const task = ctx.store.getA2aTask(taskId);
     if (!task) return rpcError(id, -32602, `Unknown task: ${taskId}`);
+    const job = ctx.jobs().find((item) => item.id === task.jobId);
+    if (!callerAllowed(job, ctx.caller)) {
+      return rpcError(id, -32602, `Unknown task: ${taskId}`);
+    }
     if (task.state !== "working") return rpcResult(id, taskView(ctx.store, taskId));
     ctx.controllers.get(taskId)?.abort();
     ctx.store.cancelRunsByOccurrence(task.jobId, task.occurrenceId, ctx.now());
-    ctx.store.updateA2aTask(taskId, { state: "canceled", summary: "canceled by A2A", now: ctx.now() });
+    ctx.store.finalizeA2aTaskAndEnqueue(taskId, { state: "canceled", summary: "canceled by A2A", now: ctx.now() });
     ctx.controllers.delete(taskId);
     return rpcResult(id, taskView(ctx.store, taskId));
   }

@@ -26,7 +26,7 @@ function result(id: string | number | null, payload: unknown): string {
 }
 
 export function createMcpHandler(options: McpHandlerOptions): McpHandler {
-  const version = options.version ?? "2.6.0";
+  const version = options.version ?? "2.7.0";
   const tools = new Map(options.tools.map((tool) => [tool.name, tool]));
   let initialized = false;
 

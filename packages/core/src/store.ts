@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { getZonedParts } from "./zoned.ts";
 import type {
+  A2aCallbackRow,
+  A2aCallbackState,
   FailureClass,
   JobStatus,
   PulseJob,
@@ -149,6 +151,18 @@ const MIGRATIONS: string[] = [
   `,
   `
   ALTER TABLE exposures ADD COLUMN allowed_callers TEXT;
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS a2a_callbacks (
+    task_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_a2a_callbacks_due ON a2a_callbacks(state, next_attempt_at);
   `,
 ];
 
@@ -940,6 +954,7 @@ export class Store {
       .all(cutoff) as Array<{ id: string; jobId: string }>;
     let removed = 0;
     for (const row of rows) {
+      this.db.query("DELETE FROM a2a_callbacks WHERE task_id = ?").run(row.id);
       const result = this.db.query("DELETE FROM a2a_tasks WHERE id = ?").run(row.id);
       removed += Number(result.changes ?? 0);
       this.db.query("DELETE FROM kv_state WHERE key = ?").run(`a2a_rate:${row.jobId}`);
@@ -1062,13 +1077,104 @@ export class Store {
   }
 
   failStaleA2aTasks(now: number): number {
-    const result = this.db
+    const rows = this.db
+      .query("SELECT id, callback_url AS callbackUrl FROM a2a_tasks WHERE state = 'working'")
+      .all() as Array<{ id: string; callbackUrl: string | null }>;
+    const tx = this.db.transaction(() => {
+      this.db
+        .query(
+          `UPDATE a2a_tasks SET state = 'failed', summary = COALESCE(summary, 'interrupted'), updated_at = ?
+           WHERE state = 'working'`,
+        )
+        .run(now);
+      for (const row of rows) {
+        if (row.callbackUrl) this.enqueueA2aCallback(row.id, now);
+      }
+    });
+    tx();
+    return rows.length;
+  }
+
+  finalizeA2aTaskAndEnqueue(
+    id: string,
+    patch: { state: string; summary?: string; runId?: string; now: number },
+  ): void {
+    const tx = this.db.transaction(() => {
+      const current = this.getA2aTask(id);
+      if (!current) return;
+      const terminal = current.state !== "working";
+      this.db
+        .query("UPDATE a2a_tasks SET state = ?, summary = ?, run_id = ?, updated_at = ? WHERE id = ?")
+        .run(
+          terminal ? current.state : patch.state,
+          (terminal ? current.summary ?? patch.summary : patch.summary) ?? null,
+          patch.runId ?? current.runId,
+          patch.now,
+          id,
+        );
+      if (terminal) return;
+      if (current.callbackUrl) this.enqueueA2aCallback(id, patch.now);
+    });
+    tx();
+  }
+
+  enqueueA2aCallback(taskId: string, now: number): void {
+    this.db
       .query(
-        `UPDATE a2a_tasks SET state = 'failed', summary = COALESCE(summary, 'interrupted'), updated_at = ?
-         WHERE state = 'working'`,
+        `INSERT INTO a2a_callbacks (task_id, state, attempts, next_attempt_at, last_error, created_at, updated_at)
+         VALUES (?, 'pending', 0, ?, NULL, ?, ?)
+         ON CONFLICT(task_id) DO UPDATE SET
+           state = 'pending', attempts = 0, next_attempt_at = excluded.next_attempt_at,
+           last_error = NULL, updated_at = excluded.updated_at
+         WHERE a2a_callbacks.state NOT IN ('delivered', 'failed')`,
       )
-      .run(now);
-    return Number(result.changes ?? 0);
+      .run(taskId, now, now, now);
+  }
+
+  getA2aCallback(taskId: string): A2aCallbackRow | null {
+    const row = this.db
+      .query(
+        `SELECT task_id AS taskId, state, attempts, next_attempt_at AS nextAttemptAt,
+                last_error AS lastError, created_at AS createdAt, updated_at AS updatedAt
+         FROM a2a_callbacks WHERE task_id = ?`,
+      )
+      .get(taskId) as A2aCallbackRow | null;
+    return row ?? null;
+  }
+
+  claimDueCallbacks(now: number, limit: number, leaseMs: number): Array<{ taskId: string; attempts: number }> {
+    return this.db
+      .query(
+        `UPDATE a2a_callbacks SET next_attempt_at = ? + ?, updated_at = ?
+         WHERE task_id IN (
+           SELECT task_id FROM a2a_callbacks WHERE state = 'pending' AND next_attempt_at <= ?
+           ORDER BY next_attempt_at LIMIT ?
+         ) AND state = 'pending'
+         RETURNING task_id AS taskId, attempts`,
+      )
+      .all(now, leaseMs, now, now, limit) as Array<{ taskId: string; attempts: number }>;
+  }
+
+  markA2aCallbackDelivered(taskId: string, now: number): void {
+    this.db
+      .query("UPDATE a2a_callbacks SET state = 'delivered', last_error = NULL, updated_at = ? WHERE task_id = ?")
+      .run(now, taskId);
+  }
+
+  markA2aCallbackFailure(
+    taskId: string,
+    attempts: number,
+    nextAttemptAt: number,
+    lastError: string,
+    now: number,
+  ): A2aCallbackState {
+    const state: A2aCallbackState = attempts >= 10 ? "failed" : "pending";
+    this.db
+      .query(
+        "UPDATE a2a_callbacks SET state = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE task_id = ?",
+      )
+      .run(state, attempts, nextAttemptAt, lastError, now, taskId);
+    return state;
   }
 
   deleteExposure(jobId: string): void {
@@ -1083,6 +1189,11 @@ export class Store {
     let removed = 0;
     for (const row of rows) {
       if (activeIds.includes(row.id)) continue;
+      const pending = this.db
+        .query("SELECT 1 AS hit FROM a2a_callbacks WHERE task_id = ? AND state = 'pending'")
+        .get(row.id) as { hit: number } | null;
+      if (pending) continue;
+      this.db.query("DELETE FROM a2a_callbacks WHERE task_id = ?").run(row.id);
       const result = this.db.query("DELETE FROM a2a_tasks WHERE id = ?").run(row.id);
       removed += Number(result.changes ?? 0);
     }

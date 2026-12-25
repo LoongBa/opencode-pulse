@@ -2,6 +2,18 @@ export const SPEC_VERSION = 1;
 export type SpecVersion = typeof SPEC_VERSION;
 
 export type TriggerKind = "cron" | "at" | "interval" | "adaptive" | "event" | "manual" | "a2a";
+
+export type A2aCallbackState = "pending" | "delivered" | "failed";
+
+export interface A2aCallbackRow {
+  taskId: string;
+  state: A2aCallbackState;
+  attempts: number;
+  nextAttemptAt: number;
+  lastError: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
 export type EventKind = "fs" | "hook" | "webhook" | "mcp";
 export type RunnerKind = "shell" | "http" | "llm" | "builtin" | "code";
 export type JobStatus = "active" | "paused" | "tripped" | "dormant" | "completed" | "archived" | "missed";

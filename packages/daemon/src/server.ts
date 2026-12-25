@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { buildAgentCard, handleA2A, handleA2aStream } from "./a2a.ts";
+import { buildAgentCard, handleA2A, handleA2aStream, runDueCallbacks } from "./a2a.ts";
 import type { A2AContext } from "./a2a.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -57,6 +57,7 @@ export interface DaemonHandle {
   store: Store;
   stop: () => Promise<void>;
   tickOnce: () => Promise<void>;
+  runDueCallbacksOnce: () => Promise<void>;
 }
 
 function json(data: unknown, status = 200): Response {
@@ -226,6 +227,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
 
   const scheduler = new Scheduler({ store, deps, jobs: initialJobs, tickMs: options.tickMs ?? 30_000 });
   const a2aControllers = new Map<string, AbortController>();
+  const a2aCallbackAbort = new AbortController();
   let boundPort: number = options.port ?? 0;
   const a2aTokenMap = new Map<string, string>();
   for (const entry of (process.env.PULSE_A2A_TOKENS ?? "").split(",")) {
@@ -252,6 +254,32 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${boundPort}`,
     fetchImpl: options.a2aFetch,
     caller,
+    secrets,
+    callbackSignal: a2aCallbackAbort.signal,
+  });
+  let inflightCallbacks: Promise<void> | null = null;
+  const runDueCallbacksOnce = (): Promise<void> => {
+    if (inflightCallbacks) return inflightCallbacks;
+    const holder = "a2a-callbacks-" + process.pid;
+    inflightCallbacks = (async () => {
+      if (!store.acquireLease("a2a_callbacks", holder, 120, now())) return;
+      try {
+        await runDueCallbacks(a2aContext());
+      } finally {
+        store.releaseLease("a2a_callbacks", holder);
+      }
+    })().finally(() => {
+      inflightCallbacks = null;
+    });
+    return inflightCallbacks;
+  };
+  const callbackTimer = setInterval(() => {
+    void runDueCallbacksOnce().catch((error: unknown) => {
+      log("warn", "a2a.callback_scan_error", { error: (error as Error).message });
+    });
+  }, 15_000);
+  void runDueCallbacksOnce().catch((error: unknown) => {
+    log("warn", "a2a.callback_scan_error", { error: (error as Error).message });
   });
   const watchers = new Map<string, { signature: string; close: () => void; degraded: boolean }>();
 
@@ -401,7 +429,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.6.0",
+          version: "2.7.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -628,9 +656,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     token,
     store,
     tickOnce,
+    runDueCallbacksOnce,
     stop: async () => {
       clearInterval(heartbeat);
       clearInterval(ticker);
+      clearInterval(callbackTimer);
+      a2aCallbackAbort.abort();
+      if (inflightCallbacks) {
+        try {
+          await inflightCallbacks;
+        } catch {
+          void 0;
+        }
+      }
       if (inflightTick) {
         try {
           await inflightTick;

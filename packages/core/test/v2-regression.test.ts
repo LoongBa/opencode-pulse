@@ -58,7 +58,19 @@ describe("v2 复核：旧库迁移（B1）", () => {
     const versions = (store as unknown as { db: Database }).db
       .query("SELECT version FROM schema_migrations ORDER BY version")
       .all() as Array<{ version: number }>;
-    expect(versions.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    expect(versions.map((row) => row.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    const columns = (store as unknown as { db: Database }).db
+      .query("PRAGMA table_info(a2a_callbacks)")
+      .all() as Array<{ name: string }>;
+    expect(columns.map((column) => column.name)).toEqual([
+      "task_id",
+      "state",
+      "attempts",
+      "next_attempt_at",
+      "last_error",
+      "created_at",
+      "updated_at",
+    ]);
     store.close();
   });
 });
