@@ -429,7 +429,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.7.0",
+          version: "2.7.1",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -483,6 +483,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       }
       if (pathname === "/jobs" && req.method === "GET") {
         return json({ ok: true, jobs: loadJobs().map((job) => maskSpecForDisplay(job)) });
+      }
+      if (pathname === "/jobs/validate" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body) return json({ ok: false, error: "invalid json" }, 400);
+        const { validateJob, computeNextDue } = await import("@pulse/core");
+        const result = validateJob(body);
+        if (!result.ok || !result.job) return json({ ok: false, errors: result.errors }, 400);
+        return json({
+          ok: true,
+          job: result.job,
+          nextDueAt: computeNextDue(result.job, now()),
+          summary: { id: result.job.id, trigger: result.job.trigger.kind, steps: result.job.pipeline.length },
+        });
       }
       if (pathname === "/jobs" && req.method === "POST") {
         const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;

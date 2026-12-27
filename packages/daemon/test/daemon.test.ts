@@ -1179,3 +1179,43 @@ describe("v2.7.0 A2A 回调持久队列与 job 级 ACL", () => {
     }
   });
 });
+
+describe("v2.7.1 /jobs/validate（向导本地校验）", () => {
+  test("合法草稿返回 nextDueAt，非法返回 errors", async () => {
+    const home = tempHome();
+    const token = "validate-token-1234567890";
+    const handle = await startDaemon({ home, port: 0, tokenOverride: token, tickMs: 10_000_000, log: () => {} });
+    const post = async (body: unknown) => {
+      const response = await fetch(`${handle.baseUrl}/jobs/validate`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pulse-token": token },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: (await response.json()) as any };
+    };
+    try {
+      const draft = {
+        specVersion: 1,
+        id: "wizard-job",
+        name: "wizard-job",
+        trigger: { kind: "interval", intervalSec: 300, catchUp: false, overlap: "skip" },
+        pipeline: [{ id: "run", runner: "builtin", command: "echo ok", timeoutSec: 10 }],
+        guard: { maxConsecutiveFailures: 3 },
+        delivery: { silentOnNoop: true, channels: ["session_only"] },
+        retention: { history: "30d", artifacts: "7d" },
+      };
+      const ok = await post(draft);
+      expect(ok.status).toBe(200);
+      expect(ok.body.ok).toBe(true);
+      expect(typeof ok.body.nextDueAt).toBe("number");
+      expect(handle.store.getJobRow("wizard-job")).toBeNull();
+
+      const bad = await post({ ...draft, id: "Bad_ID" });
+      expect(bad.status).toBe(400);
+      expect(bad.body.ok).toBe(false);
+      expect(bad.body.errors.length).toBeGreaterThan(0);
+    } finally {
+      await handle.stop();
+    }
+  });
+});
