@@ -1,0 +1,626 @@
+import { BgService, isTerminalBgStatus, parseDoneMarker, renderBgResult } from "@pulse/core";
+import type { BgReport, BgTask, LogFn, Store } from "@pulse/core";
+import { OcHttpError, OcV2Client, resolveOcService } from "@pulse/adapter-oc";
+import type { OcEvent, OcService } from "@pulse/adapter-oc";
+
+export interface BgRuntimeOptions {
+  store: Store;
+  log: LogFn;
+  now?: () => number;
+  service?: OcService | null;
+  client?: OcV2Client;
+  resolveService?: () => OcService | null;
+  createClient?: (service: OcService) => OcV2Client;
+  secrets?: string[];
+  tickMs?: number;
+  deliverMs?: number;
+  silenceSec?: number;
+  maxUnread?: number;
+  quotaPerHour?: number;
+  retryLimit?: number;
+  circuitPer5Min?: number;
+  disconnectGraceSec?: number;
+  toast?: boolean;
+  enabled?: boolean;
+}
+
+export interface BgRuntimeHandle {
+  enabled: boolean;
+  capability: "ok" | "degraded" | "disabled";
+  start: () => Promise<void>;
+  stop: () => Promise<void>;
+  tickOnce: () => Promise<void>;
+  deliverOnce: () => Promise<void>;
+  spawn: (input: {
+    idempotencyKey: string;
+    ownerSessionId: string;
+    prompt: string;
+    cwd?: string | null;
+    agent?: string | null;
+    model?: string | null;
+    mode?: "single" | "multi";
+    deadlineMin?: number;
+    source?: BgTask["source"];
+    sourceRef?: string | null;
+  }) => Promise<{ task: BgTask; duplicated: boolean }>;
+  cancel: (taskId: string) => BgReport | null;
+  inbox: (sessionId: string) => BgReport[];
+  readBy: (reportId: string, sessionId: string) => boolean;
+}
+
+const NUDGE_PREFIX = "（补投，可能重复，可忽略）\n";
+const MAX_ACCEPT_ATTEMPTS = 3;
+const MAX_NUDGES = 3;
+
+export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
+  const now = options.now ?? (() => Date.now());
+  const log = options.log;
+  const store = options.store;
+  const enabled = options.enabled ?? process.env.PULSE_BG_ENABLED === "1";
+  const silenceSec = options.silenceSec ?? Number(process.env.PULSE_BG_SILENCE_SEC ?? "300");
+  const maxUnread = options.maxUnread ?? Number(process.env.PULSE_BG_MAX_UNREAD ?? "10");
+  const quotaPerHour = options.quotaPerHour ?? Number(process.env.PULSE_BG_QUOTA_HOUR ?? "30");
+  const retryLimit = options.retryLimit ?? 5;
+  const circuitPer5Min = options.circuitPer5Min ?? 20;
+  const disconnectGraceSec = options.disconnectGraceSec ?? 60;
+  const toastEnabled = options.toast ?? process.env.PULSE_BG_TOAST !== "0";
+  let lastToastState: string | null = null;
+  const tickMs = options.tickMs ?? 15_000;
+  const deliverMs = options.deliverMs ?? 2_000;
+
+  const service = options.service === undefined ? resolveOcService() : options.service;
+  let client = options.client ?? (service ? new OcV2Client(service) : null);
+  const bg = new BgService({ store, now, log, secrets: options.secrets });
+
+  const childToTask = new Map<string, string>();
+  const retryCounts = new Map<string, number>();
+  const spawnInFlight = new Set<string>();
+  let capability: "ok" | "degraded" | "disabled" = enabled && client ? "ok" : "disabled";
+  let abort: AbortController | null = null;
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let deliverTimer: ReturnType<typeof setInterval> | null = null;
+  let ticking = false;
+  let delivering = false;
+
+  for (const task of bg.activeTasks()) {
+    if (task.childSessionId) childToTask.set(task.childSessionId, task.id);
+  }
+
+  const notifyState = (
+    state: "degraded" | "recovered" | "disconnected",
+    message: string,
+    variant: "info" | "success" | "warning",
+  ): void => {
+    if (!toastEnabled || !client) return;
+    if (lastToastState === state) return;
+    lastToastState = state;
+    void client.showToast({ title: "OpenCode Pulse · bg", message, variant, duration: 5000 }).then((ok) => {
+      if (!ok) log("debug", "bg.toast_unavailable", { state });
+    });
+  };
+
+  const finish = (
+    taskId: string,
+    status: BgTask["status"],
+    failureClass: string | null,
+    text?: string,
+    actor = "watchdog",
+  ): BgReport | null => {
+    const report = bg.finalize({ taskId, status, failureClass, text, actor, evidence: failureClass });
+    const task = store.getBgTask(taskId);
+    if (task?.childSessionId) childToTask.delete(task.childSessionId);
+    retryCounts.delete(taskId);
+    if (report) log("info", "bg.deliver_queued", { taskId, status });
+    return report;
+  };
+
+  const handleEvent = (event: OcEvent): void => {
+    if (event.type === "malformed") {
+      store.appendBgJournal({
+        taskId: "system",
+        checkpoint: "drift",
+        at: now(),
+        actor: "daemon",
+        errorClass: "bad-payload",
+      });
+      return;
+    }
+    const data = (event.data ?? {}) as Record<string, unknown>;
+    const sessionId = typeof data.sessionID === "string" ? data.sessionID : "";
+    if (event.type === "server.connected") {
+      store.kvSet("bg_host_state", "connected", now());
+      return;
+    }
+    if (sessionId === "") return;
+    const at = now();
+
+    const childTaskId = childToTask.get(sessionId);
+    if (childTaskId) {
+      const task = store.getBgTask(childTaskId);
+      if (task && !isTerminalBgStatus(task.status)) {
+        const assistantId = typeof data.assistantMessageID === "string" ? data.assistantMessageID : null;
+        bg.touch(childTaskId, at, assistantId);
+      }
+      if (event.type === "session.error") {
+        const errorType =
+          typeof data.error === "object" && data.error !== null
+            ? String(
+                (data.error as Record<string, unknown>).name ?? (data.error as Record<string, unknown>).type ?? "error",
+              )
+            : "error";
+        finish(childTaskId, "failed", errorType, undefined, "watchdog");
+        return;
+      }
+      if (event.type === "session.status") {
+        const status = data.status as { type?: string; next?: number } | undefined;
+        if (status?.type === "retry") {
+          if (typeof status.next === "number" && status.next - at > 5 * 60_000) {
+            finish(childTaskId, "failed", "retry-exhausted", undefined, "watchdog");
+            return;
+          }
+          const count = (retryCounts.get(childTaskId) ?? 0) + 1;
+          retryCounts.set(childTaskId, count);
+          if (count > retryLimit) finish(childTaskId, "failed", "retry-exhausted", undefined, "watchdog");
+        }
+        return;
+      }
+      if (event.type === "session.idle" || (event.type === "session.step.ended" && data.finish === "stop")) {
+        void concludeFromSession(childTaskId, sessionId);
+      }
+      return;
+    }
+
+    for (const report of bg.acceptedButUnconsumed()) {
+      if (report.parentSessionId !== sessionId) continue;
+      const acceptedAt = report.acceptedAt ?? 0;
+      if ((event.created ?? at) <= acceptedAt) continue;
+      if (!event.type.startsWith("session.step") && event.type !== "session.idle") continue;
+      store.updateBgReport(report.id, { deliveryState: "consumed", consumedAt: at });
+      store.appendBgJournal({
+        taskId: report.taskId,
+        checkpoint: "consumed",
+        at,
+        actor: "daemon",
+        evidence: sessionId,
+      });
+    }
+  };
+
+  const concludeFromSession = async (taskId: string, sessionId: string): Promise<void> => {
+    if (!client) return;
+    const task = store.getBgTask(taskId);
+    if (!task || isTerminalBgStatus(task.status)) return;
+    try {
+      const last = await client.lastAssistantText(sessionId);
+      if (!last) {
+        finish(taskId, "failed", "no-output", undefined, "watchdog");
+        return;
+      }
+      const done = parseDoneMarker(last.text);
+      if (task.mode === "single") {
+        finish(taskId, done !== null ? "completed" : "unverified", done !== null ? null : "no-marker", last.text, "daemon");
+        return;
+      }
+      if (done !== null) finish(taskId, "completed", null, last.text, "daemon");
+      else bg.touch(taskId, now(), last.messageId);
+    } catch (error) {
+      log("warn", "bg.conclude_error", { taskId, error: (error as Error).message });
+    }
+  };
+
+  const connect = (): void => {
+    if (abort) return;
+    const activeClient = client;
+    if (!activeClient) return;
+    const controller = new AbortController();
+    abort = controller;
+    const run = async (): Promise<void> => {
+      let backoff = 1000;
+      try {
+        while (!controller.signal.aborted) {
+          try {
+            await activeClient.subscribe(handleEvent, controller.signal);
+            if (controller.signal.aborted) return;
+            await new Promise((resolve) => setTimeout(resolve, Math.max(backoff, 1000)));
+            backoff = 1000;
+          } catch (error) {
+            if (controller.signal.aborted) return;
+            store.kvSet("bg_host_state", "disconnected", now());
+            store.kvSet("bg_disconnected_at", String(now()), now());
+            log("warn", "bg.sse_disconnected", { error: (error as Error).message });
+            notifyState("disconnected", "与 OpenCode 的连接断开，正在重连", "warning");
+            await new Promise((resolve) => setTimeout(resolve, backoff));
+            backoff = Math.min(backoff * 2, 30_000);
+          }
+        }
+      } finally {
+        if (abort === controller) abort = null;
+      }
+    };
+    void run();
+  };
+
+  const tryRecover = async (at: number): Promise<boolean> => {
+    if (!client) {
+      const resolved = options.resolveService ? options.resolveService() : resolveOcService();
+      if (!resolved) return false;
+      client = options.createClient ? options.createClient(resolved) : new OcV2Client(resolved);
+    }
+    const lastProbe = Number(store.kvGet("bg_last_probe") ?? "0") || 0;
+    if (at - lastProbe < 60_000) return false;
+    store.kvSet("bg_last_probe", String(at), at);
+    const caps = await client.capabilities();
+    if (!caps.ok) {
+      log("debug", "bg.probe_failed", { reason: caps.reason });
+      return false;
+    }
+    capability = "ok";
+    store.kvSet("bg_host_capability", "ok", at);
+    log("info", "bg.recovered", { baseUrl: caps.baseUrl });
+    notifyState("recovered", "后台回传已恢复", "success");
+    connect();
+    await reconcile();
+    return true;
+  };
+
+  const tick = async (): Promise<void> => {
+    if (ticking) return;
+    ticking = true;
+    try {
+      const at = now();
+      if (capability === "degraded") await tryRecover(at);
+
+      for (const task of bg.dueTasks(at)) {
+        if (task.childSessionId && client && capability === "ok") {
+          try {
+            await client.abortSession(task.childSessionId);
+          } catch (error) {
+            log("debug", "bg.abort_failed", { taskId: task.id, error: (error as Error).message });
+          }
+        }
+        finish(task.id, "timeout", "deadline", undefined, "watchdog");
+      }
+
+      if (capability !== "ok" || !client) return;
+
+      const disconnectedAt = Number(store.kvGet("bg_disconnected_at") ?? "0") || 0;
+      const hostState = store.kvGet("bg_host_state");
+      if (hostState === "disconnected" && disconnectedAt > 0 && at - disconnectedAt >= disconnectGraceSec * 1000) {
+        await reconcile();
+      }
+
+      for (const task of bg.silentTasks(at, silenceSec * 1000)) {
+        if (spawnInFlight.has(task.id)) continue;
+        if (task.status === "spawning") {
+          if (at - task.createdAt >= 30_000) finish(task.id, "failed", "spawn-unconfirmed", undefined, "watchdog");
+          continue;
+        }
+        if (!task.childSessionId) continue;
+        const session = await client.getSession(task.childSessionId).catch((error: Error) => {
+          log("debug", "bg.probe_session_error", { taskId: task.id, error: error.message });
+          return undefined;
+        });
+        if (session === null) {
+          finish(task.id, "orphaned", "session-lost", undefined, "watchdog");
+          continue;
+        }
+        if (session === undefined) continue;
+        const last = await client.lastAssistantText(task.childSessionId).catch((error: Error) => {
+          log("debug", "bg.probe_message_error", { taskId: task.id, error: error.message });
+          return null;
+        });
+        if (!last) {
+          finish(task.id, "failed", "no-output", undefined, "watchdog");
+          continue;
+        }
+        if (last.messageId === task.lastMessageId) {
+          try {
+            await client.abortSession(task.childSessionId);
+          } catch (error) {
+            log("debug", "bg.abort_failed", { taskId: task.id, error: (error as Error).message });
+          }
+          finish(task.id, "failed", "stalled", last.text, "watchdog");
+          continue;
+        }
+        bg.touch(task.id, at, last.messageId);
+      }
+
+      await deliverNudges(at);
+      store.kvSet("bg_tick_at", String(at), at);
+    } finally {
+      ticking = false;
+    }
+  };
+
+  const deliverNudges = async (at: number): Promise<void> => {
+    if (!client || capability !== "ok") return;
+    for (const report of bg.acceptedButUnconsumed()) {
+      if (report.acceptedAt === null) continue;
+      if (at - report.acceptedAt < silenceSec * 1000) continue;
+      if (report.consumeNudges >= MAX_NUDGES) {
+        bg.deadLetter(report.id, "nudge-exhausted");
+        continue;
+      }
+      const owner = await client.getSession(report.parentSessionId).catch(() => undefined);
+      if (owner === undefined) continue;
+      if (owner === null) {
+        store.updateBgReport(report.id, { deliveryState: "dead", deadReason: "owner-lost" });
+        continue;
+      }
+      try {
+        await client.prompt(report.parentSessionId, {
+          text: `${NUDGE_PREFIX}${renderBgResult(report)}`,
+          noReply: true,
+          delivery: "queue",
+        });
+        store.updateBgReport(report.id, {
+          consumeNudges: report.consumeNudges + 1,
+          lastError: "nudge",
+        });
+        store.appendBgJournal({
+          taskId: report.taskId,
+          checkpoint: "drift",
+          at,
+          actor: "reconcile",
+          errorClass: "nudge",
+        });
+      } catch (error) {
+        log("warn", "bg.nudge_failed", { reportId: report.id, error: (error as Error).message });
+      }
+    }
+  };
+
+  const deliver = async (): Promise<void> => {
+    if (!client || capability !== "ok" || delivering) return;
+    delivering = true;
+    const at = now();
+    try {
+      const reports = bg.pendingReports();
+      const unreadByOwner = new Map<string, number>();
+      const unreadOf = (owner: string): number => {
+        const cached = unreadByOwner.get(owner);
+        if (cached !== undefined) return cached;
+        const base = store.listUnreadBgReports(owner).length;
+        unreadByOwner.set(owner, base);
+        return base;
+      };
+      for (const report of reports) {
+        const owner = report.parentSessionId;
+        if (store.countBgReportsSince(owner, at - 5 * 60_000) > circuitPer5Min) {
+          bg.deadLetter(report.id, "circuit-open");
+          continue;
+        }
+        if (unreadOf(owner) >= maxUnread) {
+          if (report.deliveryState !== "deferred") {
+            store.updateBgReport(report.id, { deliveryState: "deferred" });
+            store.appendBgJournal({
+              taskId: report.taskId,
+              checkpoint: "delivery-failed",
+              at,
+              actor: "daemon",
+              errorClass: "backpressure",
+            });
+          }
+          continue;
+        }
+        if (!store.claimBgReport(report.id, at)) continue;
+        const ownerSession = await client.getSession(owner).catch((error: Error) => {
+          log("debug", "bg.probe_owner_error", { reportId: report.id, error: error.message });
+          return undefined;
+        });
+        if (ownerSession === undefined) {
+          store.updateBgReport(report.id, { deliveryState: "pending", nextAttemptAt: at + 5_000 }, { force: true });
+          continue;
+        }
+        if (ownerSession === null) {
+          store.updateBgReport(report.id, { deliveryState: "dead", deadReason: "owner-lost" });
+          store.appendBgJournal({
+            taskId: report.taskId,
+            checkpoint: "dead",
+            at,
+            actor: "daemon",
+            errorClass: "owner-lost",
+          });
+          log("warn", "bg.owner_lost", { taskId: report.taskId });
+          continue;
+        }
+        try {
+          const result = await client.prompt(owner, {
+            text: renderBgResult(report),
+            noReply: false,
+            delivery: "queue",
+          });
+          store.updateBgReport(report.id, {
+            deliveryState: "accepted",
+            acceptRef: result.messageId,
+            acceptedAt: at,
+            acceptAttempts: report.acceptAttempts + 1,
+            nextAttemptAt: null,
+            lastError: null,
+          });
+          unreadByOwner.set(owner, unreadOf(owner) + 1);
+          store.appendBgJournal({
+            taskId: report.taskId,
+            checkpoint: "accepted",
+            at,
+            actor: "daemon",
+            evidence: result.messageId,
+          });
+        } catch (error) {
+          const message = (error as Error).message.slice(0, 200);
+          if (error instanceof OcHttpError && error.status === 404) {
+            store.updateBgReport(report.id, { deliveryState: "dead", deadReason: "owner-lost" });
+            store.appendBgJournal({
+              taskId: report.taskId,
+              checkpoint: "dead",
+              at,
+              actor: "daemon",
+              errorClass: "owner-lost",
+            });
+            continue;
+          }
+          const attempts = report.acceptAttempts + 1;
+          if (attempts >= MAX_ACCEPT_ATTEMPTS) {
+            bg.deadLetter(report.id, "deliver-exhausted", message);
+          } else {
+            const backoff = Math.min(30_000 * 2 ** (attempts - 1), 300_000);
+            store.retryBgReport(report.id, attempts, at + backoff, message);
+            store.appendBgJournal({
+              taskId: report.taskId,
+              checkpoint: "delivery-failed",
+              at,
+              actor: "daemon",
+              errorClass: "accepted",
+            });
+          }
+        }
+      }
+    } finally {
+      delivering = false;
+    }
+  };
+
+  const reconcile = async (): Promise<void> => {
+    if (!client || capability !== "ok") return;
+    const at = now();
+    let orphaned = 0;
+    let alive = 0;
+    for (const task of bg.activeTasks()) {
+      if (!task.childSessionId) continue;
+      const session = await client.getSession(task.childSessionId).catch((error: Error) => {
+        log("debug", "bg.reconcile_probe_error", { taskId: task.id, error: error.message });
+        return undefined;
+      });
+      if (session === undefined) continue;
+      if (session === null) {
+        finish(task.id, "orphaned", "session-lost", undefined, "reconcile");
+        orphaned += 1;
+      } else {
+        bg.touch(task.id, at);
+        alive += 1;
+      }
+    }
+    store.appendBgJournal({
+      taskId: "system",
+      checkpoint: "drift",
+      at,
+      actor: "reconcile",
+      evidence: `alive=${alive};orphaned=${orphaned}`,
+    });
+    store.kvSet("bg_host_state", "connected", at);
+    store.kvSet("bg_disconnected_at", "0", at);
+  };
+
+  return {
+    enabled,
+    get capability() {
+      return capability;
+    },
+    cancel: (taskId: string) => bg.cancel(taskId),
+    inbox: (sessionId: string) => bg.inbox(sessionId),
+    readBy: (reportId: string, sessionId: string) => bg.readBy(reportId, sessionId),
+    spawn: async (input) => {
+      if (!enabled) throw new Error("bg 未启用：设置 PULSE_BG_ENABLED=1");
+      if (!client || capability !== "ok") throw new Error("bg 降级：OC 服务不可用或尚未恢复");
+      if (bg.quotaExceeded(input.ownerSessionId, quotaPerHour)) {
+        throw new Error(`bg 配额超限：每小时最多 ${quotaPerHour} 个任务`);
+      }
+      const result = bg.spawn({ ...input, source: input.source ?? "tool", actor: "daemon" });
+      if (result.duplicated) return result;
+      spawnInFlight.add(result.task.id);
+      let createdSessionId: string | null = null;
+      try {
+        const session = await client.createSession({
+          title: `pulse-bg ${input.ownerSessionId.slice(-6)}`,
+          parentID: input.ownerSessionId,
+          directory: input.cwd ?? undefined,
+        });
+        createdSessionId = session.id;
+        const attached = bg.attachChild(result.task.id, session.id);
+        if (!attached) {
+          await client.deleteSession(session.id).catch((error: Error) => {
+            log("warn", "bg.orphan_cleanup_failed", { taskId: result.task.id, error: error.message });
+          });
+          return { task: store.getBgTask(result.task.id) ?? result.task, duplicated: false };
+        }
+        childToTask.set(session.id, result.task.id);
+        await client.prompt(session.id, {
+          text: input.prompt,
+          noReply: false,
+          delivery: "queue",
+          agent: input.agent ?? undefined,
+          model: input.model ?? undefined,
+        });
+        store.appendBgJournal({
+          taskId: result.task.id,
+          checkpoint: "created",
+          at: now(),
+          actor: "daemon",
+          evidence: session.id,
+        });
+        return { task: store.getBgTask(result.task.id) ?? result.task, duplicated: false };
+      } catch (error) {
+        if (createdSessionId) {
+          await client.deleteSession(createdSessionId).catch((cleanupError: Error) => {
+            log("warn", "bg.spawn_cleanup_failed", { taskId: result.task.id, error: cleanupError.message });
+          });
+        }
+        finish(result.task.id, "failed", "spawn-failed", undefined, "daemon");
+        throw error;
+      } finally {
+        spawnInFlight.delete(result.task.id);
+      }
+    },
+    start: async () => {
+      if (!enabled) {
+        capability = "disabled";
+        return;
+      }
+      const reset = store.resetBgDeliveries();
+      if (reset > 0) {
+        store.appendBgJournal({
+          taskId: "system",
+          checkpoint: "drift",
+          at: now(),
+          actor: "reconcile",
+          errorClass: "delivering-reset",
+        });
+      }
+      if (!client) {
+        capability = "degraded";
+        log("warn", "bg.degraded", { reason: "oc service not resolved" });
+        store.kvSet("bg_host_capability", "degraded", now());
+        log("info", "bg.toast_skipped", { reason: "oc service not resolved (no client to toast)" });
+        tickTimer = setInterval(() => void tick(), tickMs);
+        deliverTimer = setInterval(() => void deliver(), deliverMs);
+        return;
+      }
+      const caps = await client.capabilities();
+      if (!caps.ok) {
+        capability = "degraded";
+        log("warn", "bg.degraded", { reason: caps.reason });
+        store.kvSet("bg_host_capability", "degraded", now());
+        notifyState("degraded", `后台回传不可用：${caps.reason ?? "OC 能力握手失败"}（每 60s 重探）`, "warning");
+        tickTimer = setInterval(() => void tick(), tickMs);
+        deliverTimer = setInterval(() => void deliver(), deliverMs);
+        return;
+      }
+      capability = "ok";
+      store.kvSet("bg_host_capability", "ok", now());
+      await reconcile();
+      connect();
+      tickTimer = setInterval(() => void tick(), tickMs);
+      deliverTimer = setInterval(() => void deliver(), deliverMs);
+    },
+    stop: async () => {
+      abort?.abort();
+      abort = null;
+      if (tickTimer) clearInterval(tickTimer);
+      if (deliverTimer) clearInterval(deliverTimer);
+      tickTimer = null;
+      deliverTimer = null;
+    },
+    tickOnce: tick,
+    deliverOnce: deliver,
+  };
+}

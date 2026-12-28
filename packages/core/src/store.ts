@@ -3,6 +3,12 @@ import { getZonedParts } from "./zoned.ts";
 import type {
   A2aCallbackRow,
   A2aCallbackState,
+  BgCheckpoint,
+  BgDeadReason,
+  BgDeliveryState,
+  BgReport,
+  BgTask,
+  BgTaskStatus,
   FailureClass,
   JobStatus,
   PulseJob,
@@ -25,6 +31,16 @@ export interface NewRunInput {
   slot?: number;
   startedAt: number;
 }
+
+const BG_DELIVERY_RANK: Record<BgDeliveryState, number> = {
+  pending: 0,
+  deferred: 0.5,
+  delivering: 1,
+  accepted: 2,
+  consumed: 3,
+  read: 4,
+  dead: 5,
+};
 
 const MIGRATIONS: string[] = [
   `
@@ -164,6 +180,69 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_a2a_callbacks_due ON a2a_callbacks(state, next_attempt_at);
   `,
+  `
+  CREATE TABLE IF NOT EXISTS bg_tasks (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    owner_session_id TEXT NOT NULL,
+    child_session_id TEXT,
+    prompt TEXT NOT NULL,
+    cwd TEXT,
+    agent TEXT,
+    model TEXT,
+    source TEXT NOT NULL,
+    source_ref TEXT,
+    mode TEXT NOT NULL DEFAULT 'single',
+    status TEXT NOT NULL,
+    failure_class TEXT,
+    deadline_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    finished_at INTEGER,
+    last_event_at INTEGER,
+    last_message_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_bg_tasks_owner ON bg_tasks(owner_session_id, created_at);
+  CREATE INDEX IF NOT EXISTS idx_bg_tasks_child ON bg_tasks(child_session_id);
+  CREATE INDEX IF NOT EXISTS idx_bg_tasks_active ON bg_tasks(status, last_event_at);
+  CREATE TABLE IF NOT EXISTS bg_reports (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    task_id TEXT NOT NULL UNIQUE,
+    parent_session_id TEXT NOT NULL,
+    child_session_id TEXT,
+    status TEXT NOT NULL,
+    failure_class TEXT,
+    summary TEXT NOT NULL,
+    artifacts TEXT,
+    created_at INTEGER NOT NULL,
+    delivery_state TEXT NOT NULL,
+    dead_reason TEXT,
+    accept_attempts INTEGER NOT NULL DEFAULT 0,
+    accept_ref TEXT,
+    accepted_at INTEGER,
+    consume_nudges INTEGER NOT NULL DEFAULT 0,
+    consumed_at INTEGER,
+    read_at INTEGER,
+    reader_session_id TEXT,
+    last_error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_bg_reports_pending ON bg_reports(delivery_state, created_at);
+  CREATE INDEX IF NOT EXISTS idx_bg_reports_owner ON bg_reports(parent_session_id, read_at);
+  CREATE TABLE IF NOT EXISTS bg_journal (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL,
+    checkpoint TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    evidence TEXT,
+    error_class TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_bg_journal_task ON bg_journal(task_id, at);
+  `,
+  `
+  ALTER TABLE bg_reports ADD COLUMN next_attempt_at INTEGER;
+  `,
 ];
 
 interface JobRow {
@@ -220,6 +299,111 @@ interface StepRow {
   error_fingerprint: string | null;
   failure_class: string | null;
   error_message: string | null;
+}
+
+interface BgTaskRow {
+  id: string;
+  idempotency_key: string;
+  owner_session_id: string;
+  child_session_id: string | null;
+  prompt: string;
+  cwd: string | null;
+  agent: string | null;
+  model: string | null;
+  source: string;
+  source_ref: string | null;
+  mode: string;
+  status: string;
+  failure_class: string | null;
+  deadline_at: number;
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+  last_event_at: number | null;
+  last_message_id: string | null;
+}
+
+interface BgReportRow {
+  seq: number;
+  id: string;
+  task_id: string;
+  parent_session_id: string;
+  child_session_id: string | null;
+  status: string;
+  failure_class: string | null;
+  summary: string;
+  artifacts: string | null;
+  created_at: number;
+  delivery_state: string;
+  dead_reason: string | null;
+  accept_attempts: number;
+  accept_ref: string | null;
+  next_attempt_at: number | null;
+  accepted_at: number | null;
+  consume_nudges: number;
+  consumed_at: number | null;
+  read_at: number | null;
+  reader_session_id: string | null;
+  last_error: string | null;
+}
+
+function toBgTask(row: BgTaskRow): BgTask {
+  return {
+    id: row.id,
+    idempotencyKey: row.idempotency_key,
+    ownerSessionId: row.owner_session_id,
+    childSessionId: row.child_session_id,
+    prompt: row.prompt,
+    cwd: row.cwd,
+    agent: row.agent,
+    model: row.model,
+    source: row.source as BgTask["source"],
+    sourceRef: row.source_ref,
+    mode: row.mode as BgTask["mode"],
+    status: row.status as BgTaskStatus,
+    failureClass: row.failure_class,
+    deadlineAt: row.deadline_at,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    lastEventAt: row.last_event_at,
+    lastMessageId: row.last_message_id,
+  };
+}
+
+function toBgReport(row: BgReportRow): BgReport {
+  let artifacts: string[] = [];
+  if (row.artifacts) {
+    try {
+      const parsed = JSON.parse(row.artifacts) as unknown;
+      if (Array.isArray(parsed)) artifacts = parsed.filter((item): item is string => typeof item === "string");
+    } catch {
+      artifacts = [];
+    }
+  }
+  return {
+    seq: row.seq,
+    id: row.id,
+    taskId: row.task_id,
+    parentSessionId: row.parent_session_id,
+    childSessionId: row.child_session_id,
+    status: row.status as BgTaskStatus,
+    failureClass: row.failure_class,
+    summary: row.summary,
+    artifacts,
+    createdAt: row.created_at,
+    deliveryState: row.delivery_state as BgDeliveryState,
+    deadReason: row.dead_reason as BgDeadReason | null,
+    acceptAttempts: row.accept_attempts,
+    acceptRef: row.accept_ref,
+    nextAttemptAt: row.next_attempt_at,
+    acceptedAt: row.accepted_at,
+    consumeNudges: row.consume_nudges,
+    consumedAt: row.consumed_at,
+    readAt: row.read_at,
+    readerSessionId: row.reader_session_id,
+    lastError: row.last_error,
+  };
 }
 
 function toRunRecord(row: RunRow): RunRecord {
@@ -1346,5 +1530,291 @@ export class Store {
       )
       .run(cutoff);
     return Number(result.changes ?? 0);
+  }
+
+  insertBgTask(task: BgTask): { task: BgTask; duplicated: boolean } {
+    const result = this.db
+      .query(
+        `INSERT INTO bg_tasks (
+          id, idempotency_key, owner_session_id, child_session_id, prompt, cwd, agent, model,
+          source, source_ref, mode, status, failure_class, deadline_at, created_at,
+          started_at, finished_at, last_event_at, last_message_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(idempotency_key) DO NOTHING`,
+      )
+      .run(
+        task.id,
+        task.idempotencyKey,
+        task.ownerSessionId,
+        task.childSessionId,
+        task.prompt,
+        task.cwd,
+        task.agent,
+        task.model,
+        task.source,
+        task.sourceRef,
+        task.mode,
+        task.status,
+        task.failureClass,
+        task.deadlineAt,
+        task.createdAt,
+        task.startedAt,
+        task.finishedAt,
+        task.lastEventAt,
+        task.lastMessageId,
+      );
+    if (Number(result.changes ?? 0) === 0) {
+      const existing = this.findBgTaskByIdempotencyKey(task.idempotencyKey);
+      if (existing) return { task: existing, duplicated: true };
+    }
+    return { task, duplicated: false };
+  }
+
+  findBgTaskByIdempotencyKey(key: string): BgTask | null {
+    const row = this.db.query("SELECT * FROM bg_tasks WHERE idempotency_key = ?").get(key) as BgTaskRow | null;
+    return row ? toBgTask(row) : null;
+  }
+
+  getBgTask(id: string): BgTask | null {
+    const row = this.db.query("SELECT * FROM bg_tasks WHERE id = ?").get(id) as BgTaskRow | null;
+    return row ? toBgTask(row) : null;
+  }
+
+  listBgTasks(filter: { ownerSessionId?: string; statuses?: BgTaskStatus[] } = {}): BgTask[] {
+    const clauses: string[] = [];
+    const params: Array<string> = [];
+    if (filter.ownerSessionId) {
+      clauses.push("owner_session_id = ?");
+      params.push(filter.ownerSessionId);
+    }
+    if (filter.statuses && filter.statuses.length > 0) {
+      clauses.push(`status IN (${filter.statuses.map(() => "?").join(",")})`);
+      params.push(...filter.statuses);
+    }
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db.query(`SELECT * FROM bg_tasks${where} ORDER BY created_at DESC`).all(...params) as BgTaskRow[];
+    return rows.map(toBgTask);
+  }
+
+  markBgTaskRunning(id: string, childSessionId: string, at: number): boolean {
+    const result = this.db
+      .query(
+        `UPDATE bg_tasks SET status = 'running', child_session_id = ?, started_at = ?, last_event_at = ?
+         WHERE id = ? AND status = 'spawning'`,
+      )
+      .run(childSessionId, at, at, id);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  touchBgTask(id: string, at: number, lastMessageId?: string | null): void {
+    this.db
+      .query("UPDATE bg_tasks SET last_event_at = ?, last_message_id = COALESCE(?, last_message_id) WHERE id = ?")
+      .run(at, lastMessageId ?? null, id);
+  }
+
+  finishBgTask(input: {
+    taskId: string;
+    status: BgTaskStatus;
+    failureClass?: string | null;
+    summary: string;
+    artifacts?: string[];
+    lastMessageId?: string | null;
+    at: number;
+    reportId: string;
+    reportCreatedAt: number;
+    actor: string;
+    evidence?: string | null;
+  }): { finished: boolean; report: BgReport | null } {
+    let finished = false;
+    this.db.transaction(() => {
+      const result = this.db
+        .query(
+          `UPDATE bg_tasks
+              SET status = ?, failure_class = ?, finished_at = ?, last_message_id = COALESCE(?, last_message_id)
+            WHERE id = ? AND status IN ('spawning','running')`,
+        )
+        .run(input.status, input.failureClass ?? null, input.at, input.lastMessageId ?? null, input.taskId);
+      if (Number(result.changes ?? 0) === 0) return;
+      finished = true;
+      const task = this.getBgTask(input.taskId);
+      if (!task) return;
+      this.db
+        .query(
+          `INSERT INTO bg_reports (
+            id, task_id, parent_session_id, child_session_id, status, failure_class, summary, artifacts,
+            created_at, delivery_state
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+          ON CONFLICT(task_id) DO NOTHING`,
+        )
+        .run(
+          input.reportId,
+          input.taskId,
+          task.ownerSessionId,
+          task.childSessionId,
+          input.status,
+          input.failureClass ?? null,
+          input.summary,
+          JSON.stringify(input.artifacts ?? []),
+          input.reportCreatedAt,
+        );
+      this.appendBgJournal({
+        taskId: input.taskId,
+        checkpoint: "terminal",
+        at: input.at,
+        actor: input.actor,
+        evidence: input.evidence ?? null,
+        errorClass: input.failureClass ?? null,
+      });
+    })();
+    return { finished, report: this.getBgReportByTask(input.taskId) };
+  }
+
+  getBgReportByTask(taskId: string): BgReport | null {
+    const row = this.db.query("SELECT * FROM bg_reports WHERE task_id = ?").get(taskId) as BgReportRow | null;
+    return row ? toBgReport(row) : null;
+  }
+
+  getBgReportById(id: string): BgReport | null {
+    const row = this.db.query("SELECT * FROM bg_reports WHERE id = ?").get(id) as BgReportRow | null;
+    return row ? toBgReport(row) : null;
+  }
+
+  listBgReports(filter: { deliveryStates?: BgDeliveryState[]; ownerSessionId?: string } = {}): BgReport[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (filter.deliveryStates && filter.deliveryStates.length > 0) {
+      clauses.push(`delivery_state IN (${filter.deliveryStates.map(() => "?").join(",")})`);
+      params.push(...filter.deliveryStates);
+    }
+    if (filter.ownerSessionId) {
+      clauses.push("parent_session_id = ?");
+      params.push(filter.ownerSessionId);
+    }
+    const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db.query(`SELECT * FROM bg_reports${where} ORDER BY seq ASC`).all(...params) as BgReportRow[];
+    return rows.map(toBgReport);
+  }
+
+  listUnreadBgReports(ownerSessionId: string): BgReport[] {
+    const rows = this.db
+      .query(
+        `SELECT * FROM bg_reports
+          WHERE parent_session_id = ? AND read_at IS NULL AND delivery_state IN ('accepted','consumed')
+          ORDER BY seq ASC`,
+      )
+      .all(ownerSessionId) as BgReportRow[];
+    return rows.map(toBgReport);
+  }
+
+  updateBgReport(
+    id: string,
+    patch: {
+      deliveryState?: BgDeliveryState;
+      deadReason?: BgDeadReason | null;
+      acceptAttempts?: number;
+      acceptRef?: string | null;
+      nextAttemptAt?: number | null;
+      acceptedAt?: number | null;
+      consumeNudges?: number;
+      consumedAt?: number | null;
+      readAt?: number | null;
+      readerSessionId?: string | null;
+      lastError?: string | null;
+    },
+    options: { force?: boolean } = {},
+  ): boolean {
+    const current = this.db.query("SELECT delivery_state FROM bg_reports WHERE id = ?").get(id) as
+      | { delivery_state: string }
+      | null;
+    if (!current) return false;
+    if (patch.deliveryState && options.force !== true) {
+      const rank = BG_DELIVERY_RANK[patch.deliveryState as BgDeliveryState];
+      const currentRank = BG_DELIVERY_RANK[current.delivery_state as BgDeliveryState];
+      if (rank < currentRank) return false;
+    }
+    const fields: string[] = [];
+    const params: Array<string | number | null> = [];
+    const set = (column: string, value: string | number | null | undefined): void => {
+      if (value === undefined) return;
+      fields.push(`${column} = ?`);
+      params.push(value);
+    };
+    set("delivery_state", patch.deliveryState);
+    set("dead_reason", patch.deadReason);
+    set("accept_attempts", patch.acceptAttempts);
+    set("accept_ref", patch.acceptRef);
+    set("next_attempt_at", patch.nextAttemptAt);
+    set("accepted_at", patch.acceptedAt);
+    set("consume_nudges", patch.consumeNudges);
+    set("consumed_at", patch.consumedAt);
+    set("read_at", patch.readAt);
+    set("reader_session_id", patch.readerSessionId);
+    set("last_error", patch.lastError);
+    if (fields.length === 0) return true;
+    params.push(id);
+    this.db.query(`UPDATE bg_reports SET ${fields.join(", ")} WHERE id = ?`).run(...params);
+    return true;
+  }
+
+  claimBgReport(id: string, now: number): boolean {
+    const result = this.db
+      .query(
+        `UPDATE bg_reports SET delivery_state = 'delivering'
+          WHERE id = ? AND delivery_state IN ('pending','deferred')
+            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`,
+      )
+      .run(id, now);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  retryBgReport(id: string, attempts: number, nextAttemptAt: number, error: string): void {
+    this.db
+      .query(
+        `UPDATE bg_reports
+            SET delivery_state = 'pending', accept_attempts = ?, next_attempt_at = ?, last_error = ?
+          WHERE id = ?`,
+      )
+      .run(attempts, nextAttemptAt, error, id);
+  }
+
+  resetBgDeliveries(): number {
+    const result = this.db
+      .query("UPDATE bg_reports SET delivery_state = 'pending' WHERE delivery_state = 'delivering'")
+      .run();
+    return Number(result.changes ?? 0);
+  }
+
+  countBgReportsSince(ownerSessionId: string, since: number): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM bg_reports WHERE parent_session_id = ? AND created_at >= ?")
+      .get(ownerSessionId, since) as { n: number };
+    return Number(row.n ?? 0);
+  }
+
+  appendBgJournal(input: {
+    taskId: string;
+    checkpoint: BgCheckpoint;
+    at: number;
+    actor: string;
+    evidence?: string | null;
+    errorClass?: string | null;
+  }): void {
+    this.db
+      .query("INSERT INTO bg_journal (task_id, checkpoint, at, actor, evidence, error_class) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(input.taskId, input.checkpoint, input.at, input.actor, input.evidence ?? null, input.errorClass ?? null);
+  }
+
+  listBgJournal(taskId: string): Array<{ checkpoint: BgCheckpoint; at: number; actor: string; evidence: string | null; errorClass: string | null }> {
+    const rows = this.db
+      .query("SELECT checkpoint, at, actor, evidence, error_class AS errorClass FROM bg_journal WHERE task_id = ? ORDER BY id ASC")
+      .all(taskId) as Array<{ checkpoint: BgCheckpoint; at: number; actor: string; evidence: string | null; errorClass: string | null }>;
+    return rows;
+  }
+
+  countBgTasksSince(ownerSessionId: string, since: number): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM bg_tasks WHERE owner_session_id = ? AND created_at >= ?")
+      .get(ownerSessionId, since) as { n: number };
+    return Number(row.n ?? 0);
   }
 }

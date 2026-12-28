@@ -21,10 +21,13 @@ import {
 import type { EngineDeps, LlmBridge, LogFn, PulseJob, PulseToolService, RunnerKind } from "@pulse/core";
 import { buildDriverForJob, createDriverBridge, defaultExec } from "@pulse/drivers";
 import { parseLoopInvocation } from "./loop-parse.ts";
+import { createBgTools, createHttpBgToolService, resolveDaemonEndpoint } from "./bg-tools.ts";
 import type { OcCommandContext, OcPluginApi } from "./loop-parse.ts";
 export type { OcCommandContext, OcCommandDefinition, OcPluginApi, OcToolDefinition } from "./loop-parse.ts";
 export { parseLoopInvocation } from "./loop-parse.ts";
 export type { LoopInvocation } from "./loop-parse.ts";
+export * from "./oc-v2.ts";
+export * from "./bg-tools.ts";
 
 export interface PulseRuntimeOptions {
   home?: string;
@@ -433,4 +436,10 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
   };
 
   for (const tool of createPulseTools(toolService)) api.tool(tool);
+
+  const endpoint = resolveDaemonEndpoint(process.env, runtime.home);
+  if (endpoint) {
+    const bgService = createHttpBgToolService({ endpoint });
+    for (const tool of createBgTools(bgService)) api.tool(tool);
+  }
 }

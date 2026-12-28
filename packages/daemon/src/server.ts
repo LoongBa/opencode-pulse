@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { buildAgentCard, handleA2A, handleA2aStream, runDueCallbacks } from "./a2a.ts";
 import type { A2AContext } from "./a2a.ts";
+import { createBgRuntime } from "./bg.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +27,7 @@ import {
   DISPLAY_MASK,
   loadJobsFromDirs,
   redactKnown,
+  buildBgIdempotencyKey,
   saveJobFile,
   shellRunner,
   builtinRunner,
@@ -48,6 +50,17 @@ export interface DaemonOptions {
   a2aFetch?: typeof fetch;
   workdir?: () => string;
   tokenOverride?: string;
+  bg?: {
+    enabled?: boolean;
+    client?: import("@pulse/adapter-oc").OcV2Client;
+    service?: import("@pulse/adapter-oc").OcService | null;
+    tickMs?: number;
+    deliverMs?: number;
+    silenceSec?: number;
+    maxUnread?: number;
+    quotaPerHour?: number;
+    retryLimit?: number;
+  };
 }
 
 export interface DaemonHandle {
@@ -58,6 +71,15 @@ export interface DaemonHandle {
   stop: () => Promise<void>;
   tickOnce: () => Promise<void>;
   runDueCallbacksOnce: () => Promise<void>;
+  bg?: {
+    capability: () => string;
+    tickOnce: () => Promise<void>;
+    deliverOnce: () => Promise<void>;
+    spawn: (input: Record<string, unknown>) => Promise<unknown>;
+    cancel: (taskId: string) => unknown;
+    inbox: (sessionId: string) => unknown;
+    readBy: (reportId: string, sessionId: string) => boolean;
+  };
 }
 
 function json(data: unknown, status = 200): Response {
@@ -211,6 +233,22 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     env: process.env as Record<string, string>,
     secrets,
   };
+
+  const bgRuntime = createBgRuntime({
+    store,
+    log,
+    now,
+    secrets,
+    enabled: options.bg?.enabled ?? process.env.PULSE_BG_ENABLED === "1",
+    client: options.bg?.client,
+    service: options.bg?.service,
+    tickMs: options.bg?.tickMs,
+    deliverMs: options.bg?.deliverMs,
+    silenceSec: options.bg?.silenceSec,
+    maxUnread: options.bg?.maxUnread,
+    quotaPerHour: options.bg?.quotaPerHour,
+    retryLimit: options.bg?.retryLimit,
+  });
 
   const loadJobs = (): PulseJob[] => loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]).jobs;
   const syncJobs = (jobs: PulseJob[]): void => {
@@ -429,10 +467,11 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.8.0",
+          version: "2.9.0",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
+          bg: bgRuntime.capability,
         };
         return json(portrait);
       }
@@ -658,11 +697,82 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           errors: loaded.errors,
         });
       }
+      if (pathname === "/bg/spawn" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!body) return json({ ok: false, error: "invalid json" }, 400);
+        const ownerSessionId = typeof body.ownerSessionId === "string" ? body.ownerSessionId : "";
+        const prompt = typeof body.prompt === "string" ? body.prompt : "";
+        if (!ownerSessionId || !prompt) return json({ ok: false, error: "ownerSessionId 与 prompt 必填" }, 400);
+        const source =
+          body.source === "schedule" || body.source === "loop" || body.source === "manual" || body.source === "tool"
+            ? body.source
+            : "cli";
+        const cwd = typeof body.cwd === "string" ? body.cwd : null;
+        const agent = typeof body.agent === "string" ? body.agent : null;
+        const model = typeof body.model === "string" ? body.model : null;
+        const idempotencyKey =
+          typeof body.idempotencyKey === "string" && body.idempotencyKey !== ""
+            ? body.idempotencyKey
+            : buildBgIdempotencyKey(source, ownerSessionId, [prompt, cwd, agent, model]);
+        try {
+          const result = await bgRuntime.spawn({
+            idempotencyKey,
+            ownerSessionId,
+            prompt,
+            cwd,
+            agent,
+            model,
+            mode: body.mode === "multi" ? "multi" : "single",
+            deadlineMin: typeof body.deadlineMin === "number" ? body.deadlineMin : undefined,
+            source,
+            sourceRef: typeof body.sourceRef === "string" ? body.sourceRef : null,
+          });
+          return json({ ok: true, task: result.task, duplicated: result.duplicated });
+        } catch (error) {
+          return json({ ok: false, error: (error as Error).message }, 503);
+        }
+      }
+      const bgCancelMatch = /^\/bg\/([^/]+)\/cancel$/.exec(pathname);
+      if (bgCancelMatch && req.method === "POST") {
+        const id = decodeURIComponent(bgCancelMatch[1] ?? "");
+        const report = bgRuntime.cancel(id);
+        if (!report) return json({ ok: false, error: "task not found" }, 404);
+        return json({ ok: true, report });
+      }
+      if (pathname === "/bg/tasks" && req.method === "GET") {
+        const ownerSessionId = url.searchParams.get("ownerSessionId") ?? undefined;
+        const statusParam = url.searchParams.get("status");
+        const statuses = statusParam
+          ? statusParam.split(",").filter((item): item is "spawning" | "running" | "completed" | "unverified" | "failed" | "timeout" | "canceled" | "orphaned" =>
+              ["spawning", "running", "completed", "unverified", "failed", "timeout", "canceled", "orphaned"].includes(item),
+            )
+          : undefined;
+        return json({ ok: true, capability: bgRuntime.capability, tasks: store.listBgTasks({ ownerSessionId, statuses }) });
+      }
+      if (pathname === "/bg/inbox" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as { sessionId?: string; reportId?: string } | null;
+        const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
+        if (!sessionId) return json({ ok: false, error: "sessionId 必填" }, 400);
+        if (typeof body?.reportId === "string" && body.reportId !== "") {
+          if (!store.getBgReportById(body.reportId)) return json({ ok: false, error: "report not found" }, 404);
+          const ok = bgRuntime.readBy(body.reportId, sessionId);
+          return json({ ok, reports: [] }, ok ? 200 : 403);
+        }
+        return json({ ok: true, reports: bgRuntime.inbox(sessionId) });
+      }
+      const bgReceiptsMatch = /^\/bg\/receipts\/([^/]+)$/.exec(pathname);
+      if (bgReceiptsMatch && req.method === "GET") {
+        const id = decodeURIComponent(bgReceiptsMatch[1] ?? "");
+        const task = store.getBgTask(id);
+        if (!task) return json({ ok: false, error: "task not found" }, 404);
+        return json({ ok: true, task, report: store.getBgReportByTask(id), journal: store.listBgJournal(id) });
+      }
       return text("not found", 404);
     },
   });
 
   boundPort = server.port ?? boundPort;
+  await bgRuntime.start();
   return {
     port: server.port ?? 0,
     baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${server.port}`,
@@ -670,11 +780,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     store,
     tickOnce,
     runDueCallbacksOnce,
+    bg: {
+      capability: () => bgRuntime.capability,
+      tickOnce: () => bgRuntime.tickOnce(),
+      deliverOnce: () => bgRuntime.deliverOnce(),
+      spawn: async (input) => bgRuntime.spawn(input as Parameters<typeof bgRuntime.spawn>[0]),
+      cancel: (taskId: string) => bgRuntime.cancel(taskId),
+      inbox: (sessionId: string) => bgRuntime.inbox(sessionId),
+      readBy: (reportId: string, sessionId: string) => bgRuntime.readBy(reportId, sessionId),
+    },
     stop: async () => {
       clearInterval(heartbeat);
       clearInterval(ticker);
       clearInterval(callbackTimer);
       a2aCallbackAbort.abort();
+      await bgRuntime.stop();
       if (inflightCallbacks) {
         try {
           await inflightCallbacks;

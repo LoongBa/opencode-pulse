@@ -193,6 +193,12 @@ retention: { history: 30d, artifacts: 7d }
 | **V-31** 任务级 ACL | 用 `agent-a` 创建任务后，用 `agent-b` 调 `tasks/get` / `tasks/cancel`；再用 owner 调用 | `agent-b` 返回 `-32602`（与不存在任务同码）；owner 与 `agent-a` 正常读取/取消 | 三次 JSON |
 | **V-32** `/pulse` 向导 | 重启 OC 后输入 `/pulse` | 打开对话框；填 cron/id/命令，非法 id 报错不落库，合法创建后 `pulse list` 可见 | 截图 + `pulse list` |
 | **V-33** LLM 前置 | 任务设 `preGate.kind=llm` + prompt“只输出 PASS/FAIL”；分别让 LLM 输出 PASS/FAIL | PASS 执行；FAIL 记 skipped(pregate)；无可用 LLM 时明确失败 | `pulse logs` |
+| **V-34** bg 自动回传 | `PULSE_BG_ENABLED=1` 启动 daemon；主会话调 `bg_spawn`（prompt 要求最后输出 `[pulse:done] 摘要`） | 主会话不主动查询即收到 `[bg-result] ... status=completed`；`pulse bg receipts <id>` 可见台账 created/terminal/accepted | 主会话输出 + receipts |
+| **V-35** bg 失败终态 | `bg_spawn` 指定不存在的模型 / 让子会话报错 | 收到 `status=failed` 且 `failure_class` 非空；不会停在 running | 主会话输出 + receipts |
+| **V-36** bg 断电补投 | 终态产生后立即 `pulse daemon stop`，再启动 | 重启后自动补投一次；`bg_reports` 中 `accept_attempts` 有记录 | receipts + 主会话输出 |
+| **V-37** bg 不 steer | 主会话正在跑长任务时产生 bg 结果 | 结果以 `delivery=queue` 排队，等主会话当前轮结束才被处理，不插入当前推理 | receipts `accept_ref` + 观察时序 |
+| **V-39** bg 状态 toast | 停掉 OC 或让能力握手失败后启动 daemon；再恢复 OC | 状态切换时各弹一次 toast（warning/success），60s 重探期间不重复弹 | 截图 + `/health` 的 `bg` 字段 |
+| **V-38** 定时入口复用 | 按方案 §十三 YAML 建任务，shell 步骤调 `pulse bg spawn --key "$PULSE_OCCURRENCE_ID"` | 到点创建 bg 任务；同一 occurrence 重复执行不重复建任务 | `pulse bg list` + receipts |
 
 ### 宿主与工程
 

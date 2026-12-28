@@ -213,7 +213,7 @@ export async function executeJob(
       startedAt: spec.startedAt,
       signal: controller.signal,
       now: deps.now,
-      env: { ...(deps.env ?? {}) },
+      env: { ...(deps.env ?? {}), PULSE_OCCURRENCE_ID: occurrenceId },
       outcomes: [],
       kv: {
         get: (key) => deps.store.kvGet(key),

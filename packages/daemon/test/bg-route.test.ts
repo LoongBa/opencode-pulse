@@ -1,0 +1,133 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+import { startDaemon } from "../src/server.ts";
+import { tempDir } from "../../core/test/helpers.ts";
+
+const homes: string[] = [];
+
+afterAll(() => {
+  for (const dir of homes.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      void 0;
+    }
+  }
+});
+
+describe("bg 控制面路由", () => {
+  test("未带 token 拒绝；bg 未启用时 spawn 返回 503", async () => {
+    const home = tempDir("pulse-bg-route-");
+    homes.push(home);
+    const daemon = await startDaemon({ home, tickMs: 60_000, bg: { enabled: false } });
+    try {
+      const unauthorized = await fetch(`${daemon.baseUrl}/bg/tasks`);
+      expect(unauthorized.status).toBe(401);
+
+      const spawn = await fetch(`${daemon.baseUrl}/bg/spawn`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pulse-token": daemon.token },
+        body: JSON.stringify({ ownerSessionId: "ses_x", prompt: "do" }),
+      });
+      expect(spawn.status).toBe(503);
+
+      const tasks = await fetch(`${daemon.baseUrl}/bg/tasks`, { headers: { "x-pulse-token": daemon.token } });
+      expect(tasks.status).toBe(200);
+      const body = (await tasks.json()) as { ok: boolean; capability: string; tasks: unknown[] };
+      expect(body.ok).toBe(true);
+      expect(body.capability).toBe("disabled");
+      expect(body.tasks).toEqual([]);
+
+      const inbox = await fetch(`${daemon.baseUrl}/bg/inbox`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-pulse-token": daemon.token },
+        body: JSON.stringify({ sessionId: "ses_x" }),
+      });
+      expect(inbox.status).toBe(200);
+
+      const receipts = await fetch(`${daemon.baseUrl}/bg/receipts/bg_missing`, {
+        headers: { "x-pulse-token": daemon.token },
+      });
+      expect(receipts.status).toBe(404);
+    } finally {
+      await daemon.stop();
+    }
+  });
+
+  test("启用且客户端可用时可 spawn，并按 key 去重", async () => {
+    const home = tempDir("pulse-bg-route-ok-");
+    homes.push(home);
+    const client = {
+      capabilities: async () => ({ ok: true, baseUrl: "fake" }),
+      createSession: async () => ({ id: `ses_child_${Math.random().toString(36).slice(2, 8)}` }),
+      prompt: async () => ({ messageId: "msg_1", delivery: "queue" }),
+      messages: async () => [],
+      lastAssistantText: async () => null,
+      getSession: async (id: string) => ({ id }),
+      deleteSession: async () => undefined,
+      abortSession: async () => undefined,
+      subscribe: async (_handler: unknown, signal: AbortSignal) => {
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) resolve();
+          else signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    };
+    const daemon = await startDaemon({
+      home,
+      tickMs: 60_000,
+      bg: { enabled: true, client: client as never },
+    });
+    try {
+      const headers = { "content-type": "application/json", "x-pulse-token": daemon.token };
+      const first = await fetch(`${daemon.baseUrl}/bg/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ownerSessionId: "ses_owner", prompt: "do", idempotencyKey: "k1" }),
+      });
+      expect(first.status).toBe(200);
+      const firstBody = (await first.json()) as { task: { id: string; status: string }; duplicated: boolean };
+      expect(firstBody.duplicated).toBe(false);
+      expect(firstBody.task.status).toBe("running");
+
+      const second = await fetch(`${daemon.baseUrl}/bg/spawn`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ ownerSessionId: "ses_owner", prompt: "do", idempotencyKey: "k1" }),
+      });
+      const secondBody = (await second.json()) as { task: { id: string }; duplicated: boolean };
+      expect(secondBody.duplicated).toBe(true);
+      expect(secondBody.task.id).toBe(firstBody.task.id);
+
+      const taskId = firstBody.task.id;
+      daemon.store.finishBgTask({
+        taskId,
+        status: "completed",
+        summary: "done",
+        at: Date.now(),
+        reportId: "bgr_1",
+        reportCreatedAt: Date.now(),
+        actor: "test",
+      });
+      const readWrong = await fetch(`${daemon.baseUrl}/bg/inbox`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sessionId: "ses_other", reportId: "bgr_1" }),
+      });
+      expect(readWrong.status).toBe(403);
+      const readRight = await fetch(`${daemon.baseUrl}/bg/inbox`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ sessionId: "ses_owner", reportId: "bgr_1" }),
+      });
+      expect(readRight.status).toBe(200);
+      const reports = await fetch(`${daemon.baseUrl}/bg/receipts/${taskId}`, { headers });
+      const receipt = (await reports.json()) as { report: { deliveryState: string; readerSessionId: string } };
+      expect(receipt.report.deliveryState).toBe("read");
+      expect(receipt.report.readerSessionId).toBe("ses_owner");
+    } finally {
+      await daemon.stop();
+    }
+  });
+});

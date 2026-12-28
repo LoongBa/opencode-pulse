@@ -1,6 +1,6 @@
 {
   "name": "@pulse/daemon",
-  "version": "2.8.0",
+  "version": "2.9.0",
   "private": true,
   "type": "module",
   "main": "src/main.ts",
@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@pulse/core": "workspace:*",
-    "@pulse/drivers": "workspace:*"
+    "@pulse/drivers": "workspace:*",
+    "@pulse/adapter-oc": "workspace:*"
   }
 }

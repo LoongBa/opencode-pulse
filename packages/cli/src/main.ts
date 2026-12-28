@@ -164,6 +164,11 @@ function usage(): void {
       "  explain \"<cron>\" [--tz Asia/Shanghai]  解释表达式与未来 5 次触发",
       "  doctor                              环境与任务自检",
       "  daemon start|stop|install [--apply]|status pulsed（start=前台，install=后台保活）",
+      "  bg spawn --prompt <text> --session <ses_id> [--key k] [--mode single|multi] [--deadline 30]",
+      "  bg list [--session <ses_id>] [--status a,b]   后台任务列表",
+      "  bg inbox --session <ses_id>                  补收未读终态结果（并标记已读）",
+      "  bg receipts <task-id>                        任务 + 回传 + 台账",
+      "  bg cancel <task-id>",
       "  hook install|remove [--hook pre-push|post-commit] [--job <id>]  安装 git 钩子",
       "",
     ].join("\n"),
@@ -820,12 +825,117 @@ async function cmdNewLoop(argv: string[], store: Store, now: number): Promise<nu
   }
 }
 
+async function cmdBg(rest: string[]): Promise<number> {
+  const [sub, ...args] = rest;
+  const { positional, flags } = parseFlags(args);
+  const baseUrl = process.env.PULSE_DAEMON_URL?.trim() || `http://127.0.0.1:${process.env.PULSE_PORT ?? "8787"}`;
+  const token = loadOrCreateToken(HOME);
+  const request = async (path: string, init: RequestInit = {}): Promise<Record<string, unknown>> => {
+    const response = await fetch(`${baseUrl.replace(/\/+$/, "")}${path}`, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        "x-pulse-token": token,
+        ...(init.headers as Record<string, string> | undefined),
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`daemon ${response.status}: ${text.slice(0, 300)}`);
+    return JSON.parse(text) as Record<string, unknown>;
+  };
+  try {
+    if (sub === "spawn") {
+      const prompt = typeof flags.prompt === "string" ? flags.prompt : positional.join(" ").trim();
+      const session = typeof flags.session === "string" ? flags.session : "";
+      if (!prompt || !session) {
+        process.stderr.write("用法：pulse bg spawn --prompt <text> --session <ses_id> [--key k] [--mode single|multi] [--deadline 30]\n");
+        return 2;
+      }
+      const body: Record<string, unknown> = { prompt, ownerSessionId: session };
+      if (typeof flags.key === "string") body.idempotencyKey = flags.key;
+      if (typeof flags.mode === "string") body.mode = flags.mode;
+      if (typeof flags.deadline === "string") body.deadlineMin = Number(flags.deadline);
+      if (typeof flags.cwd === "string") body.cwd = flags.cwd;
+      if (typeof flags.agent === "string") body.agent = flags.agent;
+      if (typeof flags.model === "string") body.model = flags.model;
+      if (typeof flags.source === "string") body.source = flags.source;
+      if (typeof flags.ref === "string") body.sourceRef = flags.ref;
+      const result = await request("/bg/spawn", { method: "POST", body: JSON.stringify(body) });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === "list") {
+      const query = new URLSearchParams();
+      if (typeof flags.session === "string") query.set("ownerSessionId", flags.session);
+      if (typeof flags.status === "string") query.set("status", flags.status);
+      const result = await request(`/bg/tasks${query.toString() ? `?${query.toString()}` : ""}`);
+      const tasks = (result.tasks ?? []) as Array<Record<string, unknown>>;
+      if (tasks.length === 0) {
+        process.stdout.write("(无后台任务)\n");
+        return 0;
+      }
+      for (const task of tasks) {
+        process.stdout.write(
+          `${String(task.id).slice(0, 14)} | ${task.status} | ${task.mode} | ${new Date(Number(task.createdAt)).toISOString()} | ${String(task.childSessionId ?? "-")} | ${String(task.prompt).slice(0, 40)}\n`,
+        );
+      }
+      return 0;
+    }
+    if (sub === "inbox") {
+      const session = typeof flags.session === "string" ? flags.session : positional[0];
+      if (!session) {
+        process.stderr.write("用法：pulse bg inbox --session <ses_id>\n");
+        return 2;
+      }
+      const result = await request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId: session }) });
+      const reports = (result.reports ?? []) as Array<Record<string, unknown>>;
+      if (reports.length === 0) {
+        process.stdout.write("(无未读结果)\n");
+        return 0;
+      }
+      for (const report of reports) {
+        process.stdout.write(
+          `[bg-result] ${report.childSessionId} status=${report.status} task=${report.taskId}\n  ${report.summary}\n`,
+        );
+      }
+      return 0;
+    }
+    if (sub === "receipts") {
+      const id = positional[0];
+      if (!id) {
+        process.stderr.write("用法：pulse bg receipts <task-id>\n");
+        return 2;
+      }
+      const result = await request(`/bg/receipts/${encodeURIComponent(id)}`);
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    if (sub === "cancel") {
+      const id = positional[0];
+      if (!id) {
+        process.stderr.write("用法：pulse bg cancel <task-id>\n");
+        return 2;
+      }
+      const result = await request(`/bg/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      return 0;
+    }
+    process.stderr.write("用法：pulse bg spawn|list|inbox|receipts|cancel\n");
+    return 2;
+  } catch (error) {
+    process.stderr.write(`bg 失败：${(error as Error).message}\n`);
+    return 1;
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (!command || command === "help" || command === "--help") {
     usage();
     return 0;
   }
+  if (command === "bg") return cmdBg(rest);
   const store = new Store(DB_PATH);
   const now = Date.now();
   try {

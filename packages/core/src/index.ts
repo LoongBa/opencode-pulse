@@ -10,6 +10,7 @@ export * from "./pregate.ts";
 export * from "./pipeline.ts";
 export * from "./guards.ts";
 export * from "./delivery.ts";
+export * from "./bg.ts";
 export * from "./notify-governance.ts";
 export * from "./digest.ts";
 export * from "./alerting.ts";

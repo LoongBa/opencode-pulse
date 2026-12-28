@@ -345,3 +345,89 @@ export interface GuardDecision {
   reason?: string;
   notify: NotifyPayload["severity"];
 }
+
+export type BgTaskStatus =
+  | "spawning"
+  | "running"
+  | "completed"
+  | "unverified"
+  | "failed"
+  | "timeout"
+  | "canceled"
+  | "orphaned";
+
+export type BgMode = "single" | "multi";
+
+export type BgSource = "tool" | "schedule" | "loop" | "cli" | "manual";
+
+export type BgDeliveryState =
+  | "pending"
+  | "deferred"
+  | "delivering"
+  | "accepted"
+  | "consumed"
+  | "read"
+  | "dead";
+
+export type BgDeadReason =
+  | "owner-lost"
+  | "deliver-exhausted"
+  | "nudge-exhausted"
+  | "quota"
+  | "circuit-open";
+
+export type BgCheckpoint =
+  | "created"
+  | "accepted"
+  | "consumed"
+  | "terminal"
+  | "read"
+  | "delivery-failed"
+  | "dead"
+  | "drift";
+
+export interface BgTask {
+  id: string;
+  idempotencyKey: string;
+  ownerSessionId: string;
+  childSessionId: string | null;
+  prompt: string;
+  cwd: string | null;
+  agent: string | null;
+  model: string | null;
+  source: BgSource;
+  sourceRef: string | null;
+  mode: BgMode;
+  status: BgTaskStatus;
+  failureClass: string | null;
+  deadlineAt: number;
+  createdAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+  lastEventAt: number | null;
+  lastMessageId: string | null;
+}
+
+export interface BgReport {
+  seq: number;
+  id: string;
+  taskId: string;
+  parentSessionId: string;
+  childSessionId: string | null;
+  status: BgTaskStatus;
+  failureClass: string | null;
+  summary: string;
+  artifacts: string[];
+  createdAt: number;
+  deliveryState: BgDeliveryState;
+  deadReason: BgDeadReason | null;
+  acceptAttempts: number;
+  acceptRef: string | null;
+  nextAttemptAt: number | null;
+  acceptedAt: number | null;
+  consumeNudges: number;
+  consumedAt: number | null;
+  readAt: number | null;
+  readerSessionId: string | null;
+  lastError: string | null;
+}
