@@ -106,11 +106,19 @@ export interface StepSpec {
   allowedTools?: string[];
 }
 
-export interface PreGateSpec {
-  command: string;
-  triggerOn: "non_zero" | "zero" | "output_changed";
-  timeoutSec: number;
-}
+export type PreGateSpec =
+  | {
+      kind: "command";
+      command: string;
+      triggerOn: "non_zero" | "zero" | "output_changed";
+      timeoutSec: number;
+    }
+  | {
+      kind: "llm";
+      prompt: string;
+      model?: ModelSpec;
+      timeoutSec: number;
+    };
 
 export interface LockSpec {
   scope: "repo" | "workdir" | "global";

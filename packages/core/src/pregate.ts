@@ -9,6 +9,8 @@ export interface PreGateResult {
   stdout: string;
   timedOut: boolean;
   nextHash?: { key: string; value: string };
+  tokensIn?: number;
+  tokensOut?: number;
 }
 
 function cacheKey(ctx: RunContext): string {
@@ -20,6 +22,40 @@ export async function runPreGate(
   ctx: RunContext,
   exec: typeof execShell = execShell,
 ): Promise<PreGateResult> {
+  if (spec.kind === "llm") {
+    if (!ctx.llm) {
+      return { hit: false, reason: "pregate_llm_unavailable", exitCode: null, stdout: "", timedOut: false };
+    }
+    try {
+      const response = await ctx.llm.run({
+        prompt: spec.prompt,
+        model: spec.model?.primary,
+        cwd: ctx.workdir,
+        env: ctx.env,
+        signal: ctx.signal,
+        timeoutSec: spec.timeoutSec,
+      });
+      const stdout = response.output ?? "";
+      const pass = /\bPASS\b/i.test(stdout) && !/\bFAIL\b/i.test(stdout);
+      return {
+        hit: pass,
+        reason: pass ? "pregate_llm_pass" : "pregate_llm_fail",
+        exitCode: null,
+        stdout: truncateKeepEnds(stdout, 2000, 2000),
+        timedOut: false,
+        tokensIn: response.tokensIn,
+        tokensOut: response.tokensOut,
+      };
+    } catch (error) {
+      return {
+        hit: false,
+        reason: `pregate_llm_error: ${(error as Error).message}`,
+        exitCode: null,
+        stdout: "",
+        timedOut: false,
+      };
+    }
+  }
   const result = await exec({
     command: spec.command,
     cwd: ctx.workdir,

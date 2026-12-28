@@ -20,8 +20,10 @@ type Draft = {
   intervalRaw: string;
   cron: string;
   timezone: string;
-  precondition: "none" | "command";
+  precondition: "none" | "command" | "llm";
   preCommand: string;
+  prePrompt: string;
+  modelPrimary: string;
   action: "command" | "llm";
   command: string;
   prompt: string;
@@ -85,7 +87,12 @@ function buildJob(draft: Draft): Record<string, unknown> {
     retention: { history: "30d", artifacts: "7d" },
   };
   if (draft.precondition === "command") {
-    job.preGate = { command: draft.preCommand.trim(), triggerOn: "non_zero", timeoutSec: 60 };
+    job.preGate = { kind: "command", command: draft.preCommand.trim(), triggerOn: "non_zero", timeoutSec: 60 };
+  } else if (draft.precondition === "llm") {
+    job.preGate = { kind: "llm", prompt: draft.prePrompt.trim(), timeoutSec: 120 };
+  }
+  if (draft.action === "llm" && draft.modelPrimary) {
+    step.model = { primary: draft.modelPrimary };
   }
   return job;
 }
@@ -155,6 +162,8 @@ function startWizard(api: any): void {
     timezone: "",
     precondition: "none",
     preCommand: "",
+    prePrompt: "",
+    modelPrimary: "",
     action: "command",
     command: "",
     prompt: "",
@@ -263,6 +272,38 @@ function startWizard(api: any): void {
     ], (choice: string) => void finish(choice !== "plain", choice === "dry"));
   };
 
+  const modelOptions = (): any[] => {
+    const options = [{ title: "跟随默认模型", value: "", description: "不写入 model，由驱动默认策略决定" }];
+    try {
+      for (const provider of api.state?.provider ?? []) {
+        const models = provider?.models ?? {};
+        for (const modelID of Object.keys(models)) {
+          const info = models[modelID] ?? {};
+          options.push({
+            title: `${provider.id}/${modelID}`,
+            value: `${provider.id}/${modelID}`,
+            description: info.name ?? "",
+          });
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return options;
+  };
+
+  const askModel = (next: () => void) => {
+    const options = modelOptions();
+    if (options.length <= 1) {
+      next();
+      return;
+    }
+    select("选择模型（LLM 执行）", options, (value: string) => {
+      draft.modelPrimary = value;
+      next();
+    });
+  };
+
   const askAction = () => {
     select("执行内容", [
       { title: "具体命令（shell/builtin）", value: "command" },
@@ -274,7 +315,7 @@ function startWizard(api: any): void {
           draft.prompt = input;
           ask("验收命令（可空）", "例如：bun test", draft.verifyCommand, (verify) => {
             draft.verifyCommand = verify;
-            askCreateMode();
+            askModel(askCreateMode);
           });
         });
       } else {
@@ -290,12 +331,18 @@ function startWizard(api: any): void {
     select("前置条件", [
       { title: "无", value: "none" },
       { title: "本地判断（命令退出码）", value: "command" },
-      { title: "LLM 判断（下一版本支持）", value: "llm", disabled: true },
+      { title: "LLM 判断（只输出 PASS/FAIL）", value: "llm" },
     ], (value: string) => {
       if (value === "command") {
         draft.precondition = "command";
         ask("前置命令（非 0 才继续）", "例如：git diff --quiet", draft.preCommand, (input) => {
           draft.preCommand = input;
+          askAction();
+        });
+      } else if (value === "llm") {
+        draft.precondition = "llm";
+        ask("LLM 前置判断提示词", "要求只输出 PASS 或 FAIL，例如：当前分支有未提交改动吗？有则 PASS", draft.prePrompt, (input) => {
+          draft.prePrompt = input;
           askAction();
         });
       } else {

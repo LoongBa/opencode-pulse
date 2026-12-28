@@ -657,7 +657,7 @@ const SHELL_BUILTINS = new Set([
 function collectRequiredBinaries(job: PulseJob): string[] {
   const bins = new Set<string>(job.requires ?? []);
   if (job.preGate) {
-    const bin = firstToken(job.preGate.command);
+    const bin = job.preGate.kind === "command" ? firstToken(job.preGate.command) : "";
     if (bin && !SHELL_BUILTINS.has(bin)) bins.add(bin);
   }
   for (const step of job.pipeline) {

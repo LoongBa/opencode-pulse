@@ -113,7 +113,7 @@ describe("v1.3.1 模板依赖（M-02）", () => {
       const job = createJobFromTemplate(name, `tpl-${name.slice(0, 3)}`);
       const requires = new Set(job.requires ?? []);
       const commands: string[] = [];
-      if (job.preGate) commands.push(job.preGate.command);
+      if (job.preGate?.kind === "command") commands.push(job.preGate.command);
       for (const step of job.pipeline) {
         if (step.runner === "shell" && step.command) commands.push(step.command);
       }

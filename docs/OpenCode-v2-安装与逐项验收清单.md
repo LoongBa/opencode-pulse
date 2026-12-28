@@ -192,6 +192,7 @@ retention: { history: 30d, artifacts: 7d }
 | **V-30** 回调持久补投 | 设 `PULSE_A2A_CALLBACK_ALLOWLIST=127.0.0.1`；收端首次返回 503，之后成功；回调入队后重启 daemon | daemon 重启后自动补投；收端共收到 2 次（第二成功），带 `Idempotency-Key`；`/a2a` 任务终态不变 | 收端日志 + 两次请求头 |
 | **V-31** 任务级 ACL | 用 `agent-a` 创建任务后，用 `agent-b` 调 `tasks/get` / `tasks/cancel`；再用 owner 调用 | `agent-b` 返回 `-32602`（与不存在任务同码）；owner 与 `agent-a` 正常读取/取消 | 三次 JSON |
 | **V-32** `/pulse` 向导 | 重启 OC 后输入 `/pulse` | 打开对话框；填 cron/id/命令，非法 id 报错不落库，合法创建后 `pulse list` 可见 | 截图 + `pulse list` |
+| **V-33** LLM 前置 | 任务设 `preGate.kind=llm` + prompt“只输出 PASS/FAIL”；分别让 LLM 输出 PASS/FAIL | PASS 执行；FAIL 记 skipped(pregate)；无可用 LLM 时明确失败 | `pulse logs` |
 
 ### 宿主与工程
 

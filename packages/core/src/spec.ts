@@ -395,20 +395,38 @@ export function validateJob(input: unknown, now: number = Date.now()): Validatio
   if (preGateRaw !== undefined) {
     if (!isRecord(preGateRaw)) errors.push("preGate 必须是对象");
     else {
-      const command = asString(preGateRaw.command);
-      if (!command) errors.push("preGate.command 不能为空");
-      const triggerOn = asString(preGateRaw.triggerOn) ?? "non_zero";
-      if (!["non_zero", "zero", "output_changed"].includes(triggerOn)) {
-        errors.push(`preGate.triggerOn 非法："${triggerOn}"`);
-      }
+      const kind = asString(preGateRaw.kind) ?? "command";
       const timeoutSec = asNumber(preGateRaw.timeoutSec) ?? 30;
       if (timeoutSec <= 0 || timeoutSec > 600) errors.push("preGate.timeoutSec 必须在 1-600");
-      if (command) {
-        preGate = {
-          command,
-          triggerOn: triggerOn as "non_zero" | "zero" | "output_changed",
-          timeoutSec: Math.trunc(timeoutSec),
-        };
+      if (kind === "llm") {
+        const prompt = asString(preGateRaw.prompt);
+        if (!prompt) errors.push("preGate.prompt 不能为空");
+        let model: PulseJob["pipeline"][number]["model"];
+        if (isRecord(preGateRaw.model)) {
+          const primary = asString(preGateRaw.model.primary);
+          if (!primary) errors.push("preGate.model.primary 不能为空");
+          else model = { primary, fallback: asStringArray(preGateRaw.model.fallback) };
+        }
+        if (prompt) {
+          preGate = { kind: "llm", prompt, model, timeoutSec: Math.trunc(timeoutSec) };
+        }
+      } else if (kind === "command") {
+        const command = asString(preGateRaw.command);
+        if (!command) errors.push("preGate.command 不能为空");
+        const triggerOn = asString(preGateRaw.triggerOn) ?? "non_zero";
+        if (!["non_zero", "zero", "output_changed"].includes(triggerOn)) {
+          errors.push(`preGate.triggerOn 非法："${triggerOn}"`);
+        }
+        if (command) {
+          preGate = {
+            kind: "command",
+            command,
+            triggerOn: triggerOn as "non_zero" | "zero" | "output_changed",
+            timeoutSec: Math.trunc(timeoutSec),
+          };
+        }
+      } else {
+        errors.push(`preGate.kind 非法："${kind}"`);
       }
     }
   }
