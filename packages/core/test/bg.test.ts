@@ -42,6 +42,13 @@ describe("bg 摘要与 artifacts", () => {
     expect(parseDoneMarker(text)).toBeNull();
   });
 
+  test("完成标记容错：方括号丢失、全角/大写都认", () => {
+    expect(parseDoneMarker("pulse:done 完成，见 docs/a.md")).toBe("完成，见 docs/a.md");
+    expect(parseDoneMarker("【PULSE:DONE】完成")).toBe("完成");
+    expect(parseDoneMarker("[pulse:done]：完成")).toBe("完成");
+    expect(parseDoneMarker("随便说说 pulse:done 不算")).toBeNull();
+  });
+
   test("无标记时取首行并剥离 markdown", () => {
     expect(extractSummary("```\ncode\n```\n## 结果：改了 3 个文件")).toBe("结果：改了 3 个文件");
     expect(extractSummary("   ")).toContain("未提供摘要");

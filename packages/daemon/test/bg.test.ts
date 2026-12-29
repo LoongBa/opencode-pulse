@@ -270,8 +270,9 @@ describe("bg runtime", () => {
     clock += 11_000;
     await bg.tickOnce();
     const report = store.getBgReportByTask(result.task.id)!;
-    expect(report.deliveryState).toBe("dead");
-    expect(report.deadReason).toBe("nudge-exhausted");
+    expect(report.deliveryState).toBe("accepted");
+    expect(report.lastError).toBe("nudge-exhausted");
+    expect(store.listUnreadBgReports("ses_owner")).toHaveLength(1);
   });
 
   test("断线宽限：会话仍存在时不误杀", async () => {
@@ -485,17 +486,19 @@ describe("bg runtime", () => {
     expect(store.getBgReportById("bgr_pending")?.deliveryState).not.toBe("delivering");
   });
 
-  test("spawn 失败时清理孤儿子会话", async () => {
+  test("spawn 失败时清理孤儿子会话，并返回可查的失败任务", async () => {
     clock = 1_000;
     const store = openStore();
     const oc = fakeOc();
     const bg = await runtime(store, oc);
     oc.failPromptStatus = 500;
-    await expect(
-      bg.spawn({ idempotencyKey: "k11", ownerSessionId: "ses_owner", prompt: "do" }),
-    ).rejects.toThrow();
+    const result = await bg.spawn({ idempotencyKey: "k11", ownerSessionId: "ses_owner", prompt: "do" });
+    expect(result.task.status).toBe("failed");
     expect(oc.deleted).toHaveLength(1);
-    expect(store.listBgReports()[0]?.status).toBe("failed");
+    const report = store.listBgReports()[0];
+    expect(report?.status).toBe("failed");
+    expect(report?.failureClass).toBe("spawn-failed");
+    expect(report?.summary).toContain("500");
   });
 
   test("背压计入库里已有的未读基值", async () => {
@@ -518,6 +521,49 @@ describe("bg runtime", () => {
     await flush();
     await bg.deliverOnce();
     expect(store.getBgReportByTask(fresh.task.id)?.deliveryState).toBe("deferred");
+  });
+
+  test("重启对账：停机期间已完成并带标记的任务直接收敛 completed", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    oc.sessions.add("ses_child_done");
+    oc.messages.set("ses_child_done", [{ id: "msg_done", type: "assistant", text: "pulse:done 完成，见 docs/x.md" }]);
+    store.insertBgTask({
+      id: "bg_offline",
+      idempotencyKey: "offline-1",
+      ownerSessionId: "ses_owner",
+      childSessionId: "ses_child_done",
+      prompt: "do",
+      cwd: null,
+      agent: null,
+      model: null,
+      source: "tool",
+      sourceRef: null,
+      mode: "single",
+      status: "running",
+      failureClass: null,
+      deadlineAt: clock + 600_000,
+      createdAt: clock,
+      startedAt: clock,
+      finishedAt: null,
+      lastEventAt: clock,
+      lastMessageId: null,
+    });
+
+    const handle = createBgRuntime({
+      store,
+      log: () => {},
+      now: () => clock,
+      enabled: true,
+      client: oc.client,
+      tickMs: 999_999,
+      deliverMs: 999_999,
+    });
+    runtimes.push(handle);
+    await handle.start();
+    expect(store.getBgTask("bg_offline")?.status).toBe("completed");
+    expect(store.getBgReportByTask("bg_offline")?.summary).toContain("完成");
   });
 
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {

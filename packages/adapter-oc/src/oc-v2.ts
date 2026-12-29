@@ -16,9 +16,27 @@ export interface OcSessionInfo {
 
 export interface OcMessage {
   id: string;
-  time?: number;
+  time?: number | { created?: number };
   text?: string;
   type?: string;
+  outcome?: string;
+  content?: Array<{ type?: string; text?: string }>;
+}
+
+function messageText(message: OcMessage): string {
+  if (typeof message.text === "string" && message.text !== "") return message.text;
+  if (!Array.isArray(message.content)) return "";
+  return message.content
+    .filter((part) => part && (part.type === "text" || part.type === undefined) && typeof part.text === "string")
+    .map((part) => part.text ?? "")
+    .join("\n")
+    .trim();
+}
+
+function messageTime(message: OcMessage): number {
+  if (typeof message.time === "number") return message.time;
+  if (message.time && typeof message.time.created === "number") return message.time.created;
+  return 0;
 }
 
 export interface OcEvent {
@@ -256,12 +274,12 @@ export class OcV2Client {
 
   async lastAssistantText(sessionId: string): Promise<{ messageId: string; text: string } | null> {
     const messages = await this.messages(sessionId, 20);
-    for (let index = messages.length - 1; index >= 0; index--) {
-      const message = messages[index];
-      if (!message || message.type !== "assistant") continue;
-      return { messageId: message.id, text: message.text ?? "" };
-    }
-    return null;
+    const assistants = messages
+      .filter((message) => message.type === "assistant")
+      .sort((left, right) => messageTime(right) - messageTime(left));
+    const latest = assistants[0];
+    if (!latest) return null;
+    return { messageId: latest.id, text: messageText(latest) };
   }
 }
 

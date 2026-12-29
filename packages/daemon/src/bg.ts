@@ -338,7 +338,17 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       if (report.acceptedAt === null) continue;
       if (at - report.acceptedAt < silenceSec * 1000) continue;
       if (report.consumeNudges >= MAX_NUDGES) {
-        bg.deadLetter(report.id, "nudge-exhausted");
+        // 已成功投递过的结果不再转 dead：保留 accepted，仍可由 bg_inbox 取走
+        if (report.lastError !== "nudge-exhausted") {
+          store.updateBgReport(report.id, { lastError: "nudge-exhausted" });
+          store.appendBgJournal({
+            taskId: report.taskId,
+            checkpoint: "delivery-failed",
+            at,
+            actor: "reconcile",
+            errorClass: "nudge-exhausted",
+          });
+        }
         continue;
       }
       const owner = await client.getSession(report.parentSessionId).catch(() => undefined);
@@ -496,7 +506,15 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         finish(task.id, "orphaned", "session-lost", undefined, "reconcile");
         orphaned += 1;
       } else {
-        bg.touch(task.id, at);
+        const last = await client.lastAssistantText(task.childSessionId).catch((error: Error) => {
+          log("debug", "bg.reconcile_message_error", { taskId: task.id, error: error.message });
+          return null;
+        });
+        if (last && parseDoneMarker(last.text) !== null) {
+          finish(task.id, "completed", null, last.text, "reconcile");
+        } else {
+          bg.touch(task.id, at, last?.messageId ?? null);
+        }
         alive += 1;
       }
     }
@@ -551,13 +569,6 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
           agent: input.agent ?? undefined,
           model: input.model ?? undefined,
         });
-        store.appendBgJournal({
-          taskId: result.task.id,
-          checkpoint: "created",
-          at: now(),
-          actor: "daemon",
-          evidence: session.id,
-        });
         return { task: store.getBgTask(result.task.id) ?? result.task, duplicated: false };
       } catch (error) {
         if (createdSessionId) {
@@ -565,8 +576,9 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
             log("warn", "bg.spawn_cleanup_failed", { taskId: result.task.id, error: cleanupError.message });
           });
         }
-        finish(result.task.id, "failed", "spawn-failed", undefined, "daemon");
-        throw error;
+        const message = (error as Error).message || "spawn failed";
+        finish(result.task.id, "failed", "spawn-failed", message, "daemon");
+        return { task: store.getBgTask(result.task.id) ?? result.task, duplicated: false };
       } finally {
         spawnInFlight.delete(result.task.id);
       }

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { OcV2Client, resolveOcService } from "../src/oc-v2.ts";
+import { parseDoneMarker } from "../../core/src/bg.ts";
 
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
@@ -59,6 +60,30 @@ describe("oc v2 客户端", () => {
     const client = new OcV2Client({ url: "http://oc", password: "p" }, { fetchImpl });
     const last = await client.lastAssistantText("ses_c");
     expect(last).toEqual({ messageId: "msg_a", text: "a" });
+  });
+
+  test("assistant 文本在 content 数组里，且列表是新到旧", async () => {
+    const fetchImpl = (async () =>
+      jsonResponse({
+        data: [
+          {
+            id: "msg_new",
+            time: { created: 2000 },
+            type: "assistant",
+            content: [
+              { type: "reasoning", text: "思考" },
+              { type: "text", text: "完成，见 docs/a.md\n[pulse:done] 完成" },
+            ],
+          },
+          { id: "msg_old", time: { created: 1000 }, type: "assistant", content: [{ type: "text", text: "旧的" }] },
+          { id: "msg_idle", time: { created: 2100 }, type: "idle", outcome: "succeeded" },
+        ],
+      })) as unknown as typeof fetch;
+    const client = new OcV2Client({ url: "http://oc", password: "p" }, { fetchImpl });
+    const last = await client.lastAssistantText("ses_c");
+    expect(last?.messageId).toBe("msg_new");
+    expect(last?.text).toContain("[pulse:done]");
+    expect(parseDoneMarker(last?.text ?? "")).toBe("完成");
   });
 
   test("会话 404 返回 null", async () => {

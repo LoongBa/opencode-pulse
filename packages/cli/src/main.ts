@@ -877,7 +877,7 @@ async function cmdBg(rest: string[]): Promise<number> {
       }
       for (const task of tasks) {
         process.stdout.write(
-          `${String(task.id).slice(0, 14)} | ${task.status} | ${task.mode} | ${new Date(Number(task.createdAt)).toISOString()} | ${String(task.childSessionId ?? "-")} | ${String(task.prompt).slice(0, 40)}\n`,
+          `${String(task.id)} | ${task.status} | ${task.mode} | ${new Date(Number(task.createdAt)).toISOString()} | ${String(task.childSessionId ?? "-")} | ${String(task.prompt).slice(0, 40)}\n`,
         );
       }
       return 0;

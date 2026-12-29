@@ -17,6 +17,8 @@ export const BG_DEFAULT_DEADLINE_MIN = 30;
 export const BG_MAX_DEADLINE_MIN = 24 * 60;
 export const BG_DONE_MARKER = "[pulse:done]";
 
+const DONE_MARKER_RE = /^[\[【(（]?\s*pulse\s*:\s*done\s*[\]】)）]?\s*[:：\-–—]?\s*(.*)$/i;
+
 const ARTIFACT_EXTENSIONS = [".md", ".ts", ".js", ".json", ".yaml", ".yml", ".txt", ".log", ".png", ".jpg"];
 
 const ACTIVE_STATUSES: BgTaskStatus[] = ["spawning", "running"];
@@ -62,8 +64,10 @@ export function parseDoneMarker(text: string): string | null {
       inFence = !inFence;
       continue;
     }
-    if (inFence || !line.startsWith(BG_DONE_MARKER)) continue;
-    const rest = line.slice(BG_DONE_MARKER.length).trim().replace(/^[:：\-–]\s*/, "");
+    if (inFence) continue;
+    const match = DONE_MARKER_RE.exec(line);
+    if (!match) continue;
+    const rest = (match[1] ?? "").trim();
     found = rest === "" ? "完成" : rest;
   }
   return found;
@@ -123,7 +127,7 @@ export function extractArtifacts(text: string): string[] {
 export function renderBgResult(report: BgReport): string {
   const shortId = report.id.slice(-6);
   const lines = [
-    `[bg-result #${shortId}] ${report.childSessionId ?? "unknown"} status=${report.status} task=${report.taskId}`,
+    `[bg-result #${shortId}] ${report.childSessionId ?? "no-session"} status=${report.status} task=${report.taskId}`,
     `summary: ${report.summary}`,
   ];
   if (report.artifacts.length > 0) lines.push(`artifacts: ${report.artifacts.join(", ")}`);
