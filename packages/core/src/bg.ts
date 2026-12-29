@@ -18,6 +18,9 @@ export const BG_MAX_DEADLINE_MIN = 24 * 60;
 export const BG_DONE_MARKER = "[pulse:done]";
 
 const DONE_MARKER_RE = /^[\[【(（]?\s*pulse\s*:\s*done\s*[\]】)）]?\s*[:：\-–—]?\s*(.*)$/i;
+const PROGRESS_MARKER_RE = /^[\[【(（]?\s*pulse\s*:\s*progress\s*[\]】)）]?\s*[:：\-–—]?\s*(.*)$/i;
+export const BG_PROGRESS_MAX = 8;
+export const BG_PROGRESS_TEXT_MAX = 120;
 
 const ARTIFACT_EXTENSIONS = [".md", ".ts", ".js", ".json", ".yaml", ".yml", ".txt", ".log", ".png", ".jpg"];
 
@@ -71,6 +74,37 @@ export function parseDoneMarker(text: string): string | null {
     found = rest === "" ? "完成" : rest;
   }
   return found;
+}
+
+export function parseProgressMarkers(text: string): string[] {
+  let inFence = false;
+  const found: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith("```")) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = PROGRESS_MARKER_RE.exec(line);
+    if (!match) continue;
+    const note = (match[1] ?? "").trim();
+    if (note === "") continue;
+    found.push(truncate(oneLine(note), BG_PROGRESS_TEXT_MAX));
+  }
+  return found;
+}
+
+export function renderBgProgress(input: {
+  taskId: string;
+  childSessionId: string | null;
+  message: string;
+  elapsedMin: number;
+}): string {
+  return [
+    `[bg-progress #${input.taskId.slice(-6)}] ${input.childSessionId ?? "no-session"} task=${input.taskId} 已运行 ${input.elapsedMin} 分钟`,
+    input.message,
+  ].join("\n");
 }
 
 export function extractSummary(text: string, fallback = "子会话已结束，未提供摘要"): string {
@@ -153,6 +187,7 @@ export interface BgSpawnInput {
   source?: BgSource;
   sourceRef?: string | null;
   mode?: BgMode;
+  progress?: BgTask["progressMode"];
   deadlineMin?: number;
   actor?: string;
 }
@@ -197,6 +232,7 @@ export class BgService {
       source: input.source ?? "tool",
       sourceRef: input.sourceRef ?? null,
       mode: input.mode ?? "single",
+      progressMode: input.progress ?? "off",
       status: "spawning",
       failureClass: null,
       deadlineAt: now + deadlineMin * 60_000,
@@ -205,6 +241,9 @@ export class BgService {
       finishedAt: null,
       lastEventAt: null,
       lastMessageId: null,
+      progressCount: 0,
+      progressAt: null,
+      progressIndex: 0,
     };
     const result = this.store.insertBgTask(task);
     if (!result.duplicated) {

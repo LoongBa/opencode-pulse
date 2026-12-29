@@ -7,6 +7,7 @@ import {
   extractSummary,
   isValidArtifactPath,
   parseDoneMarker,
+  parseProgressMarkers,
   renderBgResult,
 } from "../src/bg.ts";
 import { Store } from "../src/store.ts";
@@ -40,6 +41,12 @@ describe("bg 摘要与 artifacts", () => {
   test("代码块内的完成标记不算数", () => {
     const text = "我在示例里写了：\n```\n[pulse:done] 不要当真\n```\n还没做完";
     expect(parseDoneMarker(text)).toBeNull();
+  });
+
+  test("进度标记：容错解析、代码块内不算", () => {
+    const text = "开始\n[pulse:progress] 改完 3 个文件\n```\npulse:progress 假的\n```\npulse:progress 跑测试";
+    expect(parseProgressMarkers(text)).toEqual(["改完 3 个文件", "跑测试"]);
+    expect(parseProgressMarkers("普通文本")).toEqual([]);
   });
 
   test("完成标记容错：方括号丢失、全角/大写都认", () => {

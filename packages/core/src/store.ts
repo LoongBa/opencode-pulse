@@ -243,6 +243,12 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE bg_reports ADD COLUMN next_attempt_at INTEGER;
   `,
+  `
+  ALTER TABLE bg_tasks ADD COLUMN progress_mode TEXT NOT NULL DEFAULT 'off';
+  ALTER TABLE bg_tasks ADD COLUMN progress_count INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE bg_tasks ADD COLUMN progress_at INTEGER;
+  ALTER TABLE bg_tasks ADD COLUMN progress_index INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 interface JobRow {
@@ -313,6 +319,7 @@ interface BgTaskRow {
   source: string;
   source_ref: string | null;
   mode: string;
+  progress_mode: string;
   status: string;
   failure_class: string | null;
   deadline_at: number;
@@ -321,6 +328,9 @@ interface BgTaskRow {
   finished_at: number | null;
   last_event_at: number | null;
   last_message_id: string | null;
+  progress_count: number;
+  progress_at: number | null;
+  progress_index: number;
 }
 
 interface BgReportRow {
@@ -360,6 +370,7 @@ function toBgTask(row: BgTaskRow): BgTask {
     source: row.source as BgTask["source"],
     sourceRef: row.source_ref,
     mode: row.mode as BgTask["mode"],
+    progressMode: row.progress_mode as BgTask["progressMode"],
     status: row.status as BgTaskStatus,
     failureClass: row.failure_class,
     deadlineAt: row.deadline_at,
@@ -368,6 +379,9 @@ function toBgTask(row: BgTaskRow): BgTask {
     finishedAt: row.finished_at,
     lastEventAt: row.last_event_at,
     lastMessageId: row.last_message_id,
+    progressCount: row.progress_count,
+    progressAt: row.progress_at,
+    progressIndex: row.progress_index,
   };
 }
 
@@ -1537,9 +1551,9 @@ export class Store {
       .query(
         `INSERT INTO bg_tasks (
           id, idempotency_key, owner_session_id, child_session_id, prompt, cwd, agent, model,
-          source, source_ref, mode, status, failure_class, deadline_at, created_at,
+          source, source_ref, mode, progress_mode, status, failure_class, deadline_at, created_at,
           started_at, finished_at, last_event_at, last_message_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(idempotency_key) DO NOTHING`,
       )
       .run(
@@ -1554,6 +1568,7 @@ export class Store {
         task.source,
         task.sourceRef,
         task.mode,
+        task.progressMode,
         task.status,
         task.failureClass,
         task.deadlineAt,
@@ -1604,6 +1619,12 @@ export class Store {
       )
       .run(childSessionId, at, at, id);
     return Number(result.changes ?? 0) > 0;
+  }
+
+  bumpBgProgress(id: string, count: number, at: number, index: number): void {
+    this.db
+      .query("UPDATE bg_tasks SET progress_count = ?, progress_at = ?, progress_index = ? WHERE id = ?")
+      .run(count, at, index, id);
   }
 
   touchBgTask(id: string, at: number, lastMessageId?: string | null): void {

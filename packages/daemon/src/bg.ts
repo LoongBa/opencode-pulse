@@ -1,4 +1,12 @@
-import { BgService, isTerminalBgStatus, parseDoneMarker, renderBgResult } from "@pulse/core";
+import {
+  BG_PROGRESS_MAX,
+  BgService,
+  isTerminalBgStatus,
+  parseDoneMarker,
+  parseProgressMarkers,
+  renderBgProgress,
+  renderBgResult,
+} from "@pulse/core";
 import type { BgReport, BgTask, LogFn, Store } from "@pulse/core";
 import { OcHttpError, OcV2Client, resolveOcService } from "@pulse/adapter-oc";
 import type { OcEvent, OcService } from "@pulse/adapter-oc";
@@ -18,6 +26,8 @@ export interface BgRuntimeOptions {
   maxUnread?: number;
   quotaPerHour?: number;
   retryLimit?: number;
+  progressIntervalSec?: number;
+  progressMax?: number;
   circuitPer5Min?: number;
   disconnectGraceSec?: number;
   toast?: boolean;
@@ -39,6 +49,7 @@ export interface BgRuntimeHandle {
     agent?: string | null;
     model?: string | null;
     mode?: "single" | "multi";
+    progress?: "off" | "heartbeat" | "report" | "both";
     deadlineMin?: number;
     source?: BgTask["source"];
     sourceRef?: string | null;
@@ -61,6 +72,8 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
   const maxUnread = options.maxUnread ?? Number(process.env.PULSE_BG_MAX_UNREAD ?? "10");
   const quotaPerHour = options.quotaPerHour ?? Number(process.env.PULSE_BG_QUOTA_HOUR ?? "30");
   const retryLimit = options.retryLimit ?? 5;
+  const progressIntervalSec = options.progressIntervalSec ?? Number(process.env.PULSE_BG_PROGRESS_SEC ?? "300");
+  const progressMax = options.progressMax ?? Number(process.env.PULSE_BG_PROGRESS_MAX ?? String(BG_PROGRESS_MAX));
   const circuitPer5Min = options.circuitPer5Min ?? 20;
   const disconnectGraceSec = options.disconnectGraceSec ?? 60;
   const toastEnabled = options.toast ?? process.env.PULSE_BG_TOAST !== "0";
@@ -86,8 +99,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     if (task.childSessionId) childToTask.set(task.childSessionId, task.id);
   }
 
-  const notifyState = (
-    state: "degraded" | "recovered" | "disconnected",
+  const notifyState = (    state: "degraded" | "recovered" | "disconnected",
     message: string,
     variant: "info" | "success" | "warning",
   ): void => {
@@ -112,6 +124,73 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     retryCounts.delete(taskId);
     if (report) log("info", "bg.deliver_queued", { taskId, status });
     return report;
+  };
+
+  const progressEnabled = (task: BgTask, kind: "heartbeat" | "report"): boolean => {
+    if (task.progressMode === "both") return true;
+    return task.progressMode === kind;
+  };
+
+  const sendProgress = async (task: BgTask, message: string, nextIndex: number): Promise<void> => {
+    if (!client || capability !== "ok") return;
+    if (task.progressCount >= progressMax) return;
+    const at = now();
+    const elapsedMin = Math.max(1, Math.round((at - (task.startedAt ?? task.createdAt)) / 60_000));
+    try {
+      await client.prompt(task.ownerSessionId, {
+        text: renderBgProgress({
+          taskId: task.id,
+          childSessionId: task.childSessionId,
+          message,
+          elapsedMin,
+        }),
+        noReply: true,
+        delivery: "queue",
+      });
+      store.bumpBgProgress(task.id, task.progressCount + 1, at, nextIndex);
+      store.appendBgJournal({
+        taskId: task.id,
+        checkpoint: "progress",
+        at,
+        actor: "daemon",
+        evidence: message.slice(0, 60),
+      });
+    } catch (error) {
+      log("warn", "bg.progress_failed", { taskId: task.id, error: (error as Error).message });
+    }
+  };
+
+  const forwardMarkers = async (taskId: string, sessionId: string): Promise<void> => {
+    if (!client) return;
+    const task = store.getBgTask(taskId);
+    if (!task || !progressEnabled(task, "report")) return;
+    try {
+      const last = await client.lastAssistantText(sessionId);
+      if (!last) return;
+      const markers = parseProgressMarkers(last.text).slice(task.progressIndex);
+      let index = task.progressIndex;
+      let count = task.progressCount;
+      for (const marker of markers) {
+        if (count >= progressMax) break;
+        index += 1;
+        await sendProgress({ ...task, progressCount: count, progressIndex: index - 1 }, marker, index);
+        count += 1;
+      }
+    } catch (error) {
+      log("debug", "bg.progress_scan_failed", { taskId, error: (error as Error).message });
+    }
+  };
+
+  const heartbeatProgress = async (at: number): Promise<void> => {
+    for (const task of bg.activeTasks()) {
+      if (!progressEnabled(task, "heartbeat")) continue;
+      if (task.progressCount >= progressMax) continue;
+      const last = task.progressAt ?? task.startedAt ?? task.createdAt;
+      if (at - last < progressIntervalSec * 1000) continue;
+      const elapsedMin = Math.max(1, Math.round((at - (task.startedAt ?? task.createdAt)) / 60_000));
+      const message = `仍在运行（${elapsedMin} 分钟），最近事件 ${task.lastEventAt ? "正常" : "未知"}`;
+      await sendProgress(task, message, task.progressIndex);
+    }
   };
 
   const handleEvent = (event: OcEvent): void => {
@@ -163,6 +242,9 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
           if (count > retryLimit) finish(childTaskId, "failed", "retry-exhausted", undefined, "watchdog");
         }
         return;
+      }
+      if (event.type === "session.step.ended" || event.type === "session.idle") {
+        void forwardMarkers(childTaskId, sessionId);
       }
       if (event.type === "session.idle" || (event.type === "session.step.ended" && data.finish === "stop")) {
         void concludeFromSession(childTaskId, sessionId);
@@ -325,6 +407,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         bg.touch(task.id, at, last.messageId);
       }
 
+      await heartbeatProgress(at);
       await deliverNudges(at);
       store.kvSet("bg_tick_at", String(at), at);
     } finally {

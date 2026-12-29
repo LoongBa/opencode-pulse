@@ -454,6 +454,7 @@ describe("bg runtime", () => {
       source: "tool",
       sourceRef: null,
       mode: "single",
+      progressMode: "off",
       status: "running",
       failureClass: null,
       deadlineAt: clock + 600_000,
@@ -462,6 +463,9 @@ describe("bg runtime", () => {
       finishedAt: clock,
       lastEventAt: clock,
       lastMessageId: "m1",
+      progressCount: 0,
+      progressAt: null,
+      progressIndex: 0,
     }).task;
     store.finishBgTask({
       taskId: task.id,
@@ -541,6 +545,7 @@ describe("bg runtime", () => {
       source: "tool",
       sourceRef: null,
       mode: "single",
+      progressMode: "off",
       status: "running",
       failureClass: null,
       deadlineAt: clock + 600_000,
@@ -549,6 +554,9 @@ describe("bg runtime", () => {
       finishedAt: null,
       lastEventAt: clock,
       lastMessageId: null,
+      progressCount: 0,
+      progressAt: null,
+      progressIndex: 0,
     });
 
     const handle = createBgRuntime({
@@ -566,6 +574,70 @@ describe("bg runtime", () => {
     expect(store.getBgReportByTask("bg_offline")?.summary).toContain("完成");
   });
 
+  test("进度心跳：按间隔推送、有上限、noReply=true", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc, { progressIntervalSec: 10, progressMax: 2 });
+    const spawned = await bg.spawn({
+      idempotencyKey: "prog-hb",
+      ownerSessionId: "ses_owner",
+      prompt: "do",
+      progress: "heartbeat",
+    });
+    const before = () => oc.promptCalls.filter((call) => call.input.noReply === true).length;
+    expect(before()).toBe(0);
+
+    clock += 11_000;
+    await bg.tickOnce();
+    expect(before()).toBe(1);
+
+    clock += 2_000;
+    await bg.tickOnce();
+    expect(before()).toBe(1);
+
+    clock += 11_000;
+    await bg.tickOnce();
+    expect(before()).toBe(2);
+
+    clock += 11_000;
+    await bg.tickOnce();
+    expect(before()).toBe(2);
+    expect(store.getBgTask(spawned.task.id)?.progressCount).toBe(2);
+  });
+
+  test("进度自报：转发 [pulse:progress] 且不重复", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc, { progressIntervalSec: 999 });
+    const spawned = await bg.spawn({
+      idempotencyKey: "prog-report",
+      ownerSessionId: "ses_owner",
+      prompt: "do",
+      progress: "report",
+    });
+    const child = store.getBgTask(spawned.task.id)!.childSessionId!;
+    oc.messages.set(child, [
+      {
+        id: "msg_p1",
+        type: "assistant",
+        text: "做到一半\n[pulse:progress] 已改完 3 个文件\npulse:progress 准备跑测试",
+      },
+    ]);
+    const progressCalls = () =>
+      oc.promptCalls.filter((call) => call.input.noReply === true && String(call.input.text).includes("[bg-progress"));
+
+    oc.handler?.({ type: "session.step.ended", created: 2_000, data: { sessionID: child, finish: "tool-calls" } });
+    await flush();
+    expect(progressCalls()).toHaveLength(2);
+    expect(String(progressCalls()[0]?.input.text)).toContain("已改完 3 个文件");
+
+    oc.handler?.({ type: "session.step.ended", created: 2_100, data: { sessionID: child, finish: "tool-calls" } });
+    await flush();
+    expect(progressCalls()).toHaveLength(2);
+    expect(store.getBgTask(spawned.task.id)?.progressIndex).toBe(2);
+  });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;
     const store = openStore();

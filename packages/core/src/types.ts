@@ -358,6 +358,8 @@ export type BgTaskStatus =
 
 export type BgMode = "single" | "multi";
 
+export type BgProgressMode = "off" | "heartbeat" | "report" | "both";
+
 export type BgSource = "tool" | "schedule" | "loop" | "cli" | "manual";
 
 export type BgDeliveryState =
@@ -384,6 +386,7 @@ export type BgCheckpoint =
   | "read"
   | "delivery-failed"
   | "dead"
+  | "progress"
   | "drift";
 
 export interface BgTask {
@@ -398,6 +401,7 @@ export interface BgTask {
   source: BgSource;
   sourceRef: string | null;
   mode: BgMode;
+  progressMode: BgProgressMode;
   status: BgTaskStatus;
   failureClass: string | null;
   deadlineAt: number;
@@ -406,6 +410,9 @@ export interface BgTask {
   finishedAt: number | null;
   lastEventAt: number | null;
   lastMessageId: string | null;
+  progressCount: number;
+  progressAt: number | null;
+  progressIndex: number;
 }
 
 export interface BgReport {

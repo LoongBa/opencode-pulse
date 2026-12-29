@@ -64,6 +64,7 @@ export function createHttpBgToolService(options: {
         agent: input.agent,
         model: input.model,
         mode: input.mode,
+        progress: input.progress,
         deadlineMin: input.deadlineMin,
         idempotencyKey,
         source: "tool",
@@ -90,6 +91,12 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
           agent: { type: "string" },
           model: { type: "string" },
           mode: { type: "string", enum: ["single", "multi"], description: "默认 single：一轮结束即收敛" },
+          progress: {
+            type: "string",
+            enum: ["off", "heartbeat", "report", "both"],
+            description:
+              "阶段性进度：heartbeat=每 5 分钟一条心跳；report=转发子会话输出的 [pulse:progress] 行；both=两者；默认 off。进度不唤醒模型。",
+          },
           deadlineMin: { type: "number", description: "默认 30 分钟" },
           idempotencyKey: { type: "string" },
         },
