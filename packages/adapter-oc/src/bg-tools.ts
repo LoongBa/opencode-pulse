@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { buildBgIdempotencyKey, fetchWithRetry } from "@pulse/core";
+import { buildBgIdempotencyKey } from "../../core/src/bg.ts";
+import { fetchWithRetry } from "../../core/src/http-retry.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OcCommandContext, OcToolDefinition } from "./loop-parse.ts";
