@@ -33,6 +33,7 @@ import {
   resolveRepoRoot,
   validateJob,
   parseJobYaml,
+  fetchWithRetry,
 } from "@pulse/core";
 import type { EngineDeps, PulseJob, RunRecord, RunnerKind, StepRecord } from "@pulse/core";
 import { daemonEntryPath, installService, serviceSpecFor } from "../../daemon/src/install.ts";
@@ -831,7 +832,7 @@ async function cmdBg(rest: string[]): Promise<number> {
   const baseUrl = process.env.PULSE_DAEMON_URL?.trim() || `http://127.0.0.1:${process.env.PULSE_PORT ?? "8787"}`;
   const token = loadOrCreateToken(HOME);
   const request = async (path: string, init: RequestInit = {}): Promise<Record<string, unknown>> => {
-    const response = await fetch(`${baseUrl.replace(/\/+$/, "")}${path}`, {
+    const response = await fetchWithRetry(fetch, `${baseUrl.replace(/\/+$/, "")}${path}`, {
       ...init,
       headers: {
         "content-type": "application/json",

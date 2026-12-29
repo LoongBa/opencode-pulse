@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { buildBgIdempotencyKey } from "@pulse/core";
+import { buildBgIdempotencyKey, fetchWithRetry } from "@pulse/core";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { OcCommandContext, OcToolDefinition } from "./loop-parse.ts";
@@ -34,7 +34,7 @@ export function createHttpBgToolService(options: {
 }): BgToolService {
   const doFetch = options.fetchImpl ?? fetch;
   const request = async (path: string, init: RequestInit = {}): Promise<unknown> => {
-    const response = await doFetch(`${options.endpoint.baseUrl}${path}`, {
+    const response = await fetchWithRetry(doFetch, `${options.endpoint.baseUrl}${path}`, {
       ...init,
       headers: {
         "content-type": "application/json",

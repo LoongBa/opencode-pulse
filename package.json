@@ -8,6 +8,7 @@
   ],
   "scripts": {
     "test": "bun test",
+    "test:bg": "bun test packages/core/test/bg.test.ts packages/core/test/bg-env.test.ts packages/core/test/http-retry.test.ts packages/adapter-oc/test/oc-v2.test.ts packages/adapter-oc/test/bg-tools.test.ts packages/daemon/test/bg.test.ts packages/daemon/test/bg-route.test.ts packages/daemon/test/bg-e2e.test.ts",
     "check:encoding": "bun scripts/check-encoding.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "pulse": "bun packages/cli/src/main.ts"

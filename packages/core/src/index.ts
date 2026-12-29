@@ -11,6 +11,7 @@ export * from "./pipeline.ts";
 export * from "./guards.ts";
 export * from "./delivery.ts";
 export * from "./bg.ts";
+export * from "./http-retry.ts";
 export * from "./notify-governance.ts";
 export * from "./digest.ts";
 export * from "./alerting.ts";
