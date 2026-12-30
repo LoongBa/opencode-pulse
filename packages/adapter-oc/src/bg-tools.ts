@@ -66,6 +66,7 @@ export function createHttpBgToolService(options: {
         model: input.model,
         mode: input.mode,
         progress: input.progress,
+        notify: input.notify,
         deadlineMin: input.deadlineMin,
         idempotencyKey,
         source: "tool",
@@ -97,6 +98,11 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
             enum: ["off", "heartbeat", "report", "both"],
             description:
               "阶段性进度：heartbeat=每 5 分钟一条心跳；report=转发子会话输出的 [pulse:progress] 行；both=两者；默认 off。进度不唤醒模型。",
+          },
+          notify: {
+            type: "string",
+            enum: ["off", "toast", "desktop", "both"],
+            description: "终态提示：toast=OC 内提示（仅窗口可见时能看到）；desktop=系统通知气泡（切到别的窗口也能看到）；both=两者；默认 toast。",
           },
           deadlineMin: { type: "number", description: "默认 30 分钟" },
           idempotencyKey: { type: "string" },

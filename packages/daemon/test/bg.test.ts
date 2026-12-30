@@ -455,6 +455,7 @@ describe("bg runtime", () => {
       sourceRef: null,
       mode: "single",
       progressMode: "off",
+      notifyMode: "toast",
       status: "running",
       failureClass: null,
       deadlineAt: clock + 600_000,
@@ -546,6 +547,7 @@ describe("bg runtime", () => {
       sourceRef: null,
       mode: "single",
       progressMode: "off",
+      notifyMode: "toast",
       status: "running",
       failureClass: null,
       deadlineAt: clock + 600_000,
@@ -637,6 +639,41 @@ describe("bg runtime", () => {
     await flush();
     expect(progressCalls()).toHaveLength(2);
     expect(store.getBgTask(spawned.task.id)?.progressIndex).toBe(2);
+  });
+  test("终态通知：desktop / both / off 行为正确", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const desktop: string[] = [];
+    const bg = await runtime(store, oc, {
+      notifyDesktop: async (_title: string, message: string) => {
+        desktop.push(message);
+        return true;
+      },
+    });
+
+    const spawnAndFinish = async (key: string, notify: "off" | "toast" | "desktop" | "both") => {
+      const item = await bg.spawn({ idempotencyKey: key, ownerSessionId: "ses_owner", prompt: key, notify });
+      const child = store.getBgTask(item.task.id)!.childSessionId!;
+      oc.messages.set(child, [{ id: `m_${key}`, type: "assistant", text: "pulse:done 完成，见 docs/n.md" }]);
+      oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: child } });
+      await flush();
+      return item.task.id;
+    };
+
+    await spawnAndFinish("notify-off", "off");
+    expect(desktop).toHaveLength(0);
+    expect(oc.toasts).toHaveLength(0);
+
+    await spawnAndFinish("notify-desktop", "desktop");
+    expect(desktop).toHaveLength(1);
+    expect(desktop[0]).toContain("completed");
+    expect(oc.toasts).toHaveLength(0);
+
+    await spawnAndFinish("notify-both", "both");
+    expect(desktop).toHaveLength(2);
+    expect(oc.toasts).toHaveLength(1);
+    expect(oc.toasts[0]?.variant).toBe("success");
   });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;

@@ -467,7 +467,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.1",
+          version: "2.9.2",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -723,6 +723,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
             agent,
             model,
             mode: body.mode === "multi" ? "multi" : "single",
+            notify:
+              body.notify === "off" || body.notify === "desktop" || body.notify === "both" ? body.notify : "toast",
             progress:
               body.progress === "heartbeat" || body.progress === "report" || body.progress === "both"
                 ? body.progress

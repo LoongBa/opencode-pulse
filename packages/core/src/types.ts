@@ -360,6 +360,8 @@ export type BgMode = "single" | "multi";
 
 export type BgProgressMode = "off" | "heartbeat" | "report" | "both";
 
+export type BgNotifyMode = "off" | "toast" | "desktop" | "both";
+
 export type BgSource = "tool" | "schedule" | "loop" | "cli" | "manual";
 
 export type BgDeliveryState =
@@ -402,6 +404,7 @@ export interface BgTask {
   sourceRef: string | null;
   mode: BgMode;
   progressMode: BgProgressMode;
+  notifyMode: BgNotifyMode;
   status: BgTaskStatus;
   failureClass: string | null;
   deadlineAt: number;

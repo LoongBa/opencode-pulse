@@ -6,6 +6,7 @@ import {
   parseProgressMarkers,
   renderBgProgress,
   renderBgResult,
+  spawnPlatformNotify,
 } from "@pulse/core";
 import type { BgReport, BgTask, LogFn, Store } from "@pulse/core";
 import { OcHttpError, OcV2Client, resolveOcService } from "@pulse/adapter-oc";
@@ -28,6 +29,7 @@ export interface BgRuntimeOptions {
   retryLimit?: number;
   progressIntervalSec?: number;
   progressMax?: number;
+  notifyDesktop?: (title: string, message: string) => Promise<boolean>;
   circuitPer5Min?: number;
   disconnectGraceSec?: number;
   toast?: boolean;
@@ -49,6 +51,7 @@ export interface BgRuntimeHandle {
     agent?: string | null;
     model?: string | null;
     mode?: "single" | "multi";
+    notify?: "off" | "toast" | "desktop" | "both";
     progress?: "off" | "heartbeat" | "report" | "both";
     deadlineMin?: number;
     source?: BgTask["source"];
@@ -74,6 +77,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
   const retryLimit = options.retryLimit ?? 5;
   const progressIntervalSec = options.progressIntervalSec ?? Number(process.env.PULSE_BG_PROGRESS_SEC ?? "300");
   const progressMax = options.progressMax ?? Number(process.env.PULSE_BG_PROGRESS_MAX ?? String(BG_PROGRESS_MAX));
+  const notifyDesktop = options.notifyDesktop ?? ((title: string, message: string) => spawnPlatformNotify(title, message));
   const circuitPer5Min = options.circuitPer5Min ?? 20;
   const disconnectGraceSec = options.disconnectGraceSec ?? 60;
   const toastEnabled = options.toast ?? process.env.PULSE_BG_TOAST !== "0";
@@ -123,7 +127,27 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     if (task?.childSessionId) childToTask.delete(task.childSessionId);
     retryCounts.delete(taskId);
     if (report) log("info", "bg.deliver_queued", { taskId, status });
+    if (report && task) void notifyTerminal(task, report);
     return report;
+  };
+
+  const notifyTerminal = async (task: BgTask, report: BgReport): Promise<void> => {
+    const mode = task.notifyMode;
+    if (mode === "off") return;
+    const variant = report.status === "completed" ? "success" : report.status === "unverified" ? "warning" : "error";
+    const message = `${report.status}${report.failureClass ? ` (${report.failureClass})` : ""} · ${report.summary}`.slice(0, 180);
+    if (mode === "desktop" || mode === "both") {
+      try {
+        const ok = await notifyDesktop("OpenCode Pulse · bg", message);
+        if (!ok) log("debug", "bg.desktop_notify_unavailable", { taskId: task.id });
+      } catch (error) {
+        log("warn", "bg.desktop_notify_failed", { taskId: task.id, error: (error as Error).message });
+      }
+    }
+    if ((mode === "toast" || mode === "both") && client) {
+      const ok = await client.showToast({ title: "OpenCode Pulse · bg", message, variant, duration: 6000 });
+      if (!ok) log("debug", "bg.toast_unavailable", { state: "terminal", taskId: task.id });
+    }
   };
 
   const progressEnabled = (task: BgTask, kind: "heartbeat" | "report"): boolean => {

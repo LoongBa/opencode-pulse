@@ -188,6 +188,7 @@ export interface BgSpawnInput {
   sourceRef?: string | null;
   mode?: BgMode;
   progress?: BgTask["progressMode"];
+  notify?: BgTask["notifyMode"];
   deadlineMin?: number;
   actor?: string;
 }
@@ -233,6 +234,7 @@ export class BgService {
       sourceRef: input.sourceRef ?? null,
       mode: input.mode ?? "single",
       progressMode: input.progress ?? "off",
+      notifyMode: input.notify ?? "toast",
       status: "spawning",
       failureClass: null,
       deadlineAt: now + deadlineMin * 60_000,

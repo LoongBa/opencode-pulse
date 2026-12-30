@@ -249,6 +249,9 @@ const MIGRATIONS: string[] = [
   ALTER TABLE bg_tasks ADD COLUMN progress_at INTEGER;
   ALTER TABLE bg_tasks ADD COLUMN progress_index INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  ALTER TABLE bg_tasks ADD COLUMN notify_mode TEXT NOT NULL DEFAULT 'toast';
+  `,
 ];
 
 interface JobRow {
@@ -320,6 +323,7 @@ interface BgTaskRow {
   source_ref: string | null;
   mode: string;
   progress_mode: string;
+  notify_mode: string;
   status: string;
   failure_class: string | null;
   deadline_at: number;
@@ -371,6 +375,7 @@ function toBgTask(row: BgTaskRow): BgTask {
     sourceRef: row.source_ref,
     mode: row.mode as BgTask["mode"],
     progressMode: row.progress_mode as BgTask["progressMode"],
+    notifyMode: row.notify_mode as BgTask["notifyMode"],
     status: row.status as BgTaskStatus,
     failureClass: row.failure_class,
     deadlineAt: row.deadline_at,
@@ -1551,9 +1556,9 @@ export class Store {
       .query(
         `INSERT INTO bg_tasks (
           id, idempotency_key, owner_session_id, child_session_id, prompt, cwd, agent, model,
-          source, source_ref, mode, progress_mode, status, failure_class, deadline_at, created_at,
+          source, source_ref, mode, progress_mode, notify_mode, status, failure_class, deadline_at, created_at,
           started_at, finished_at, last_event_at, last_message_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(idempotency_key) DO NOTHING`,
       )
       .run(
@@ -1569,6 +1574,7 @@ export class Store {
         task.sourceRef,
         task.mode,
         task.progressMode,
+        task.notifyMode,
         task.status,
         task.failureClass,
         task.deadlineAt,
