@@ -63,6 +63,16 @@ export interface BgRuntimeHandle {
   readBy: (reportId: string, sessionId: string) => boolean;
 }
 
+const RELEVANT_EVENTS = new Set([
+  "session.error",
+  "session.status",
+  "session.idle",
+  "session.step.started",
+  "session.step.ended",
+  "session.tool.called",
+  "session.tool.success",
+]);
+
 const NUDGE_PREFIX = "（补投，可能重复，可忽略）\n";
 const MAX_ACCEPT_ATTEMPTS = 3;
 const MAX_NUDGES = 3;
@@ -112,6 +122,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     if (!toastEnabled || !client) return;
     if (lastToastState === state) return;
     lastToastState = state;
+    if (typeof client.showToast !== "function") return;
     void client.showToast({ title: "OpenCode Pulse · bg", message, variant, duration: 5000 }).then((ok) => {
       if (!ok) log("debug", "bg.toast_unavailable", { state });
     });
@@ -148,7 +159,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         log("warn", "bg.desktop_notify_failed", { taskId: task.id, error: (error as Error).message });
       }
     }
-    if ((mode === "toast" || mode === "both") && client) {
+    if ((mode === "toast" || mode === "both") && client && typeof client.showToast === "function") {
       const ok = await client.showToast({ title: "OpenCode Pulse · bg", message, variant, duration: 6000 });
       if (!ok) log("debug", "bg.toast_unavailable", { state: "terminal", taskId: task.id });
     }
@@ -222,6 +233,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
   };
 
   const handleEvent = (event: OcEvent): void => {
+    if (event.type !== "server.connected" && event.type !== "malformed" && !RELEVANT_EVENTS.has(event.type)) return;
     if (event.type === "malformed") {
       store.appendBgJournal({
         taskId: "system",
