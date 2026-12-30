@@ -417,6 +417,7 @@ export interface BgTask {
   progressCount: number;
   progressAt: number | null;
   progressIndex: number;
+  lastSendHash: string | null;
 }
 
 export interface BgReport {

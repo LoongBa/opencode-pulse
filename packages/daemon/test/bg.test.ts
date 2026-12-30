@@ -467,6 +467,7 @@ describe("bg runtime", () => {
       progressCount: 0,
       progressAt: null,
       progressIndex: 0,
+      lastSendHash: null,
     }).task;
     store.finishBgTask({
       taskId: task.id,
@@ -559,6 +560,7 @@ describe("bg runtime", () => {
       progressCount: 0,
       progressAt: null,
       progressIndex: 0,
+      lastSendHash: null,
     });
 
     const handle = createBgRuntime({
@@ -788,6 +790,42 @@ describe("bg runtime", () => {
     oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: child } });
     await flush();
     await expect(bg.send({ taskId: item.task.id, prompt: "b" })).rejects.toThrow();
+  });
+  test("bg_send 幂等：同 prompt 不重复追加，换 key 才追加", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const item = await bg.spawn({ idempotencyKey: "send-dup", ownerSessionId: "ses_owner", prompt: "batch 1", mode: "multi" });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+    const countChild = () => oc.promptCalls.filter((call) => call.sessionId === child).length;
+    await bg.send({ taskId: item.task.id, prompt: "batch 2" });
+    const afterFirst = countChild();
+    await bg.send({ taskId: item.task.id, prompt: "batch 2" });
+    expect(countChild()).toBe(afterFirst);
+    await bg.send({ taskId: item.task.id, prompt: "batch 2", idempotencyKey: "forced-2" });
+    expect(countChild()).toBe(afterFirst + 1);
+  });
+
+  test("事件触摸按 5s 节流，避免写放大", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const item = await bg.spawn({ idempotencyKey: "thr-1", ownerSessionId: "ses_owner", prompt: "a", mode: "multi" });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+
+    clock = 6_000;
+    oc.handler?.({ type: "session.tool.success", created: 6_000, data: { sessionID: child, assistantMessageID: "msg_a" } });
+    expect(store.getBgTask(item.task.id)?.lastMessageId).toBe("msg_a");
+
+    clock = 8_000;
+    oc.handler?.({ type: "session.tool.success", created: 8_000, data: { sessionID: child, assistantMessageID: "msg_b" } });
+    expect(store.getBgTask(item.task.id)?.lastMessageId).toBe("msg_a");
+
+    clock = 12_000;
+    oc.handler?.({ type: "session.tool.success", created: 12_000, data: { sessionID: child, assistantMessageID: "msg_b" } });
+    expect(store.getBgTask(item.task.id)?.lastMessageId).toBe("msg_b");
   });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;

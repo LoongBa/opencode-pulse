@@ -1,6 +1,7 @@
 import {
   BG_PROGRESS_MAX,
   BgService,
+  hashKey,
   isTerminalBgStatus,
   parseDoneMarker,
   parseProgressMarkers,
@@ -58,7 +59,7 @@ export interface BgRuntimeHandle {
     sourceRef?: string | null;
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
   cancel: (taskId: string) => Promise<BgReport | null>;
-  send: (input: { taskId: string; prompt: string; deadlineMin?: number }) => Promise<BgTask>;
+  send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => Promise<BgTask>;
   inbox: (sessionId: string) => BgReport[];
   readBy: (reportId: string, sessionId: string) => boolean;
 }
@@ -103,6 +104,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
 
   const childToTask = new Map<string, string>();
   const retryCounts = new Map<string, number>();
+  const lastTouchAt = new Map<string, number>();
   const spawnInFlight = new Set<string>();
   let capability: "ok" | "degraded" | "disabled" = enabled && client ? "ok" : "disabled";
   let abort: AbortController | null = null;
@@ -113,6 +115,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
 
   for (const task of bg.activeTasks()) {
     if (task.childSessionId) childToTask.set(task.childSessionId, task.id);
+    lastTouchAt.set(task.id, task.lastEventAt ?? task.createdAt);
   }
 
   const notifyState = (    state: "degraded" | "recovered" | "disconnected",
@@ -258,7 +261,11 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       const task = store.getBgTask(childTaskId);
       if (task && !isTerminalBgStatus(task.status)) {
         const assistantId = typeof data.assistantMessageID === "string" ? data.assistantMessageID : null;
-        bg.touch(childTaskId, at, assistantId);
+        const previousTouch = lastTouchAt.get(childTaskId) ?? 0;
+        if (at - previousTouch >= 5_000) {
+          lastTouchAt.set(childTaskId, at);
+          bg.touch(childTaskId, at, assistantId);
+        }
       }
       if (event.type === "session.error") {
         const errorType =
@@ -672,9 +679,11 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     get capability() {
       return capability;
     },
-    send: async (input: { taskId: string; prompt: string; deadlineMin?: number }) => {
+    send: async (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => {
       const task = bg.canSend(input.taskId);
       if (!task) throw new Error("任务不存在、已终态或没有子会话，无法追加");
+      const hash = hashKey([input.idempotencyKey ?? input.prompt]);
+      if (task.lastSendHash === hash) return task;
       if (!client || capability !== "ok") throw new Error("bg 降级：OC 服务不可用");
       await client.prompt(task.childSessionId as string, {
         text: input.prompt,
@@ -721,6 +730,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
           return { task: store.getBgTask(result.task.id) ?? result.task, duplicated: false };
         }
         childToTask.set(session.id, result.task.id);
+        lastTouchAt.set(result.task.id, now());
         await client.prompt(session.id, {
           text: input.prompt,
           noReply: false,

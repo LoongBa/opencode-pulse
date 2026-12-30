@@ -8,7 +8,7 @@ import type { OcCommandContext, OcToolDefinition } from "./loop-parse.ts";
 export interface BgToolService {
   spawn: (input: Record<string, unknown> & { sessionId: string }) => Promise<unknown>;
   cancel: (taskId: string, ownerSessionId?: string) => Promise<unknown>;
-  send: (input: { taskId: string; prompt: string; deadlineMin?: number; ownerSessionId?: string }) => Promise<unknown>;
+  send: (input: { taskId: string; prompt: string; deadlineMin?: number; ownerSessionId?: string; idempotencyKey?: string }) => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -147,6 +147,7 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
           taskId: { type: "string" },
           prompt: { type: "string" },
           deadlineMin: { type: "number", description: "重置后的超时，默认 30 分钟" },
+          idempotencyKey: { type: "string", description: "同一批次重复提交时用同一 key，可避免重复追加" },
         },
       },
       handler: async (input, context: OcCommandContext) => {
@@ -158,6 +159,7 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
           taskId,
           prompt,
           deadlineMin: typeof input.deadlineMin === "number" ? input.deadlineMin : undefined,
+          idempotencyKey: typeof input.idempotencyKey === "string" ? input.idempotencyKey : undefined,
           ownerSessionId: context.sessionId,
         });
       },

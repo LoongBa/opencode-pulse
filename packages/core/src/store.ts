@@ -256,6 +256,9 @@ const MIGRATIONS: string[] = [
   ALTER TABLE bg_reports ADD COLUMN last_nudge_at INTEGER;
   CREATE INDEX IF NOT EXISTS idx_bg_reports_owner_created ON bg_reports(parent_session_id, created_at);
   `,
+  `
+  ALTER TABLE bg_tasks ADD COLUMN last_send_hash TEXT;
+  `,
 ];
 
 interface JobRow {
@@ -339,6 +342,7 @@ interface BgTaskRow {
   progress_count: number;
   progress_at: number | null;
   progress_index: number;
+  last_send_hash: string | null;
 }
 
 interface BgReportRow {
@@ -392,6 +396,7 @@ function toBgTask(row: BgTaskRow): BgTask {
     progressCount: row.progress_count,
     progressAt: row.progress_at,
     progressIndex: row.progress_index,
+    lastSendHash: row.last_send_hash,
   };
 }
 
@@ -1631,6 +1636,10 @@ export class Store {
       )
       .run(childSessionId, at, at, id);
     return Number(result.changes ?? 0) > 0;
+  }
+
+  setBgTaskSendHash(id: string, hash: string): void {
+    this.db.query("UPDATE bg_tasks SET last_send_hash = ? WHERE id = ?").run(hash, id);
   }
 
   updateBgTaskDeadline(id: string, deadlineAt: number): boolean {

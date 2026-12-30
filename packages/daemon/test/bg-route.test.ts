@@ -140,7 +140,9 @@ describe("bg 控制面路由", () => {
         body: JSON.stringify({ sessionId: "ses_owner", reportId: "bgr_1" }),
       });
       expect(readRight.status).toBe(200);
-      const reports = await fetch(`${daemon.baseUrl}/bg/receipts/${taskId}`, { headers });
+      const receiptsWrong = await fetch(`${daemon.baseUrl}/bg/receipts/${taskId}?sessionId=ses_other`, { headers });
+      expect(receiptsWrong.status).toBe(403);
+      const reports = await fetch(`${daemon.baseUrl}/bg/receipts/${taskId}?sessionId=ses_owner`, { headers });
       const receipt = (await reports.json()) as { report: { deliveryState: string; readerSessionId: string } };
       expect(receipt.report.deliveryState).toBe("read");
       expect(receipt.report.readerSessionId).toBe("ses_owner");

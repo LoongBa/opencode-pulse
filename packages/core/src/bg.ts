@@ -247,6 +247,7 @@ export class BgService {
       progressCount: 0,
       progressAt: null,
       progressIndex: 0,
+      lastSendHash: null,
     };
     const result = this.store.insertBgTask(task);
     if (!result.duplicated) {
@@ -310,8 +311,10 @@ export class BgService {
     return task;
   }
 
-  markSent(taskId: string, prompt: string, deadlineMin?: number): void {
+  markSent(taskId: string, prompt: string, deadlineMin?: number): string {
     const at = this.now();
+    const hash = hashKey([prompt]);
+    this.store.setBgTaskSendHash(taskId, hash);
     this.store.updateBgTaskDeadline(taskId, at + clampDeadline(deadlineMin) * 60_000);
     this.store.appendBgJournal({
       taskId,
@@ -320,6 +323,7 @@ export class BgService {
       actor: "tool",
       evidence: truncate(oneLine(prompt), 60),
     });
+    return hash;
   }
 
   cancel(taskId: string): BgReport | null {

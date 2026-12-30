@@ -79,7 +79,7 @@ export interface DaemonHandle {
     cancel: (taskId: string) => unknown;
     inbox: (sessionId: string) => unknown;
     readBy: (reportId: string, sessionId: string) => boolean;
-    send: (input: { taskId: string; prompt: string; deadlineMin?: number }) => Promise<unknown>;
+    send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => Promise<unknown>;
   };
 }
 
@@ -468,7 +468,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.5",
+          version: "2.9.6",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -761,7 +761,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       if (bgSendMatch && req.method === "POST") {
         const id = decodeURIComponent(bgSendMatch[1] ?? "");
         const body = (await req.json().catch(() => null)) as
-          | { prompt?: string; deadlineMin?: number; ownerSessionId?: string }
+          | { prompt?: string; deadlineMin?: number; ownerSessionId?: string; idempotencyKey?: string }
           | null;
         const prompt = typeof body?.prompt === "string" ? body.prompt : "";
         if (!prompt) return json({ ok: false, error: "prompt 必填" }, 400);
@@ -775,6 +775,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
             taskId: id,
             prompt,
             deadlineMin: typeof body?.deadlineMin === "number" ? body.deadlineMin : undefined,
+            idempotencyKey: typeof body?.idempotencyKey === "string" ? body.idempotencyKey : undefined,
           });
           return json({ ok: true, task: updated });
         } catch (error) {
@@ -807,6 +808,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const id = decodeURIComponent(bgReceiptsMatch[1] ?? "");
         const task = store.getBgTask(id);
         if (!task) return json({ ok: false, error: "task not found" }, 404);
+        const viewer = url.searchParams.get("sessionId");
+        if (viewer && viewer !== task.ownerSessionId) {
+          return json({ ok: false, error: "owner mismatch" }, 403);
+        }
         return json({ ok: true, task, report: store.getBgReportByTask(id), journal: store.listBgJournal(id) });
       }
       return text("not found", 404);
@@ -830,7 +835,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       cancel: (taskId: string) => bgRuntime.cancel(taskId),
       inbox: (sessionId: string) => bgRuntime.inbox(sessionId),
       readBy: (reportId: string, sessionId: string) => bgRuntime.readBy(reportId, sessionId),
-      send: (input: { taskId: string; prompt: string; deadlineMin?: number }) => bgRuntime.send(input),
+      send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) =>
+        bgRuntime.send(input),
     },
     stop: async () => {
       clearInterval(heartbeat);
