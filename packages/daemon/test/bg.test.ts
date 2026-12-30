@@ -675,6 +675,83 @@ describe("bg runtime", () => {
     expect(oc.toasts).toHaveLength(1);
     expect(oc.toasts[0]?.variant).toBe("success");
   });
+  test("背压随消费自动释放", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc, { maxUnread: 1 });
+    const first = await bg.spawn({ idempotencyKey: "rel-1", ownerSessionId: "ses_owner", prompt: "a" });
+    const child1 = store.getBgTask(first.task.id)!.childSessionId!;
+    oc.messages.set(child1, [{ id: "m1", type: "assistant", text: "pulse:done a" }]);
+    oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: child1 } });
+    await flush();
+    await bg.deliverOnce();
+    expect(store.getBgReportByTask(first.task.id)?.deliveryState).toBe("accepted");
+
+    // 第二件被背压
+    const second = await bg.spawn({ idempotencyKey: "rel-2", ownerSessionId: "ses_owner", prompt: "b" });
+    const child2 = store.getBgTask(second.task.id)!.childSessionId!;
+    oc.messages.set(child2, [{ id: "m2", type: "assistant", text: "pulse:done b" }]);
+    oc.handler?.({ type: "session.idle", created: 2_100, data: { sessionID: child2 } });
+    await flush();
+    await bg.deliverOnce();
+    expect(store.getBgReportByTask(second.task.id)?.deliveryState).toBe("deferred");
+
+    // 父会话消费第一条（产生 assistant 事件）→ 背压释放
+    store.updateBgReport(store.getBgReportByTask(first.task.id)!.id, { deliveryState: "consumed", consumedAt: clock });
+    await bg.deliverOnce();
+    expect(store.getBgReportByTask(second.task.id)?.deliveryState).toBe("accepted");
+  });
+
+  test("补投按上次补投时间冷却，不会每个 tick 连发", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc, { silenceSec: 300 });
+    const item = await bg.spawn({ idempotencyKey: "cool-1", ownerSessionId: "ses_owner", prompt: "a" });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+    oc.messages.set(child, [{ id: "m1", type: "assistant", text: "pulse:done a" }]);
+    oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: child } });
+    await flush();
+    await bg.deliverOnce();
+    const nudges = () => oc.promptCalls.filter((call) => call.input.noReply === true).length;
+
+    clock = 1_000 + 301_000;
+    await bg.tickOnce();
+    expect(nudges()).toBe(1);
+
+    clock += 15_000;
+    await bg.tickOnce();
+    expect(nudges()).toBe(1);
+
+    clock += 300_000;
+    await bg.tickOnce();
+    expect(nudges()).toBe(2);
+  });
+
+  test("取消会 abort 子会话，且终态只通知一次", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const desktop: string[] = [];
+    const bg = await runtime(store, oc, {
+      notifyDesktop: async (_t: string, message: string) => {
+        desktop.push(message);
+        return true;
+      },
+    });
+    const item = await bg.spawn({ idempotencyKey: "cancel-1", ownerSessionId: "ses_owner", prompt: "a", notify: "desktop" });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+    const report = await bg.cancel(item.task.id);
+    expect(report?.status).toBe("canceled");
+    expect(oc.aborted).toContain(child);
+    expect(desktop).toHaveLength(1);
+
+    await bg.cancel(item.task.id);
+    oc.handler?.({ type: "session.error", data: { sessionID: child, error: { name: "x" } } });
+    await flush();
+    expect(desktop).toHaveLength(1);
+  });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;
     const store = openStore();

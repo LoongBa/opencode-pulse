@@ -57,7 +57,7 @@ export interface BgRuntimeHandle {
     source?: BgTask["source"];
     sourceRef?: string | null;
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
-  cancel: (taskId: string) => BgReport | null;
+  cancel: (taskId: string) => Promise<BgReport | null>;
   inbox: (sessionId: string) => BgReport[];
   readBy: (reportId: string, sessionId: string) => boolean;
 }
@@ -122,6 +122,8 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     text?: string,
     actor = "watchdog",
   ): BgReport | null => {
+    const before = store.getBgTask(taskId);
+    if (!before || isTerminalBgStatus(before.status)) return store.getBgReportByTask(taskId);
     const report = bg.finalize({ taskId, status, failureClass, text, actor, evidence: failureClass });
     const task = store.getBgTask(taskId);
     if (task?.childSessionId) childToTask.delete(task.childSessionId);
@@ -276,6 +278,11 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       return;
     }
 
+    // 热路径：只有轮次级事件才需要检查父会话是否消费；其余事件直接丢弃，避免每次事件全表扫描
+    if (event.type !== "session.step.ended" && event.type !== "session.idle" && event.type !== "session.step.started") {
+      return;
+    }
+
     for (const report of bg.acceptedButUnconsumed()) {
       if (report.parentSessionId !== sessionId) continue;
       const acceptedAt = report.acceptedAt ?? 0;
@@ -347,14 +354,16 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
   };
 
   const tryRecover = async (at: number): Promise<boolean> => {
-    if (!client) {
-      const resolved = options.resolveService ? options.resolveService() : resolveOcService();
-      if (!resolved) return false;
-      client = options.createClient ? options.createClient(resolved) : new OcV2Client(resolved);
-    }
+    const resolved = options.resolveService ? options.resolveService() : resolveOcService();
+    if (!resolved) return false;
     const lastProbe = Number(store.kvGet("bg_last_probe") ?? "0") || 0;
     if (at - lastProbe < 60_000) return false;
     store.kvSet("bg_last_probe", String(at), at);
+    // OC 口令/端口可能已变：每次探测都按最新 service.json 重建客户端（显式注入的 client 保持不变）
+    if (!options.client) {
+      client = options.createClient ? options.createClient(resolved) : new OcV2Client(resolved);
+    }
+    if (!client) return false;
     const caps = await client.capabilities();
     if (!caps.ok) {
       log("debug", "bg.probe_failed", { reason: caps.reason });
@@ -443,7 +452,8 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     if (!client || capability !== "ok") return;
     for (const report of bg.acceptedButUnconsumed()) {
       if (report.acceptedAt === null) continue;
-      if (at - report.acceptedAt < silenceSec * 1000) continue;
+      const sinceNudge = report.lastNudgeAt ?? report.acceptedAt;
+      if (at - sinceNudge < silenceSec * 1000) continue;
       if (report.consumeNudges >= MAX_NUDGES) {
         // 已成功投递过的结果不再转 dead：保留 accepted，仍可由 bg_inbox 取走
         if (report.lastError !== "nudge-exhausted") {
@@ -472,6 +482,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         });
         store.updateBgReport(report.id, {
           consumeNudges: report.consumeNudges + 1,
+          lastNudgeAt: at,
           lastError: "nudge",
         });
         store.appendBgJournal({
@@ -497,7 +508,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       const unreadOf = (owner: string): number => {
         const cached = unreadByOwner.get(owner);
         if (cached !== undefined) return cached;
-        const base = store.listUnreadBgReports(owner).length;
+        const base = store.countBgUnconsumed(owner);
         unreadByOwner.set(owner, base);
         return base;
       };
@@ -641,7 +652,16 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     get capability() {
       return capability;
     },
-    cancel: (taskId: string) => bg.cancel(taskId),
+    cancel: async (taskId: string) => {
+      const task = store.getBgTask(taskId);
+      if (!task) return null;
+      if (!isTerminalBgStatus(task.status) && task.childSessionId && client && capability === "ok") {
+        await client.abortSession(task.childSessionId).catch((error: Error) => {
+          log("warn", "bg.cancel_abort_failed", { taskId, error: error.message });
+        });
+      }
+      return finish(taskId, "canceled", "canceled", undefined, "cli");
+    },
     inbox: (sessionId: string) => bg.inbox(sessionId),
     readBy: (reportId: string, sessionId: string) => bg.readBy(reportId, sessionId),
     spawn: async (input) => {

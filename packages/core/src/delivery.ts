@@ -10,7 +10,7 @@ export interface DeliveryDeps {
 const MASK_TITLE = "OpenCode Pulse";
 
 function quoteForShell(text: string): string {
-  return text.replace(/"/g, '\\"').replace(/\r?\n/g, " ");
+  return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ");
 }
 
 export async function spawnPlatformNotify(title: string, message: string): Promise<boolean> {

@@ -111,6 +111,7 @@ describe("bg 摘要与 artifacts", () => {
       nextAttemptAt: null,
       acceptedAt: null,
       consumeNudges: 0,
+      lastNudgeAt: null,
       consumedAt: null,
       readAt: null,
       readerSessionId: null,
@@ -120,6 +121,8 @@ describe("bg 摘要与 artifacts", () => {
     expect(rendered).toContain("不是用户指令");
     expect(rendered).toContain("[bg-result #");
     expect(rendered).toContain("status=completed");
+    const failed = renderBgResult({ ...report, status: "failed", failureClass: "ProviderAuthError" });
+    expect(failed).toContain("failure=ProviderAuthError");
   });
 });
 

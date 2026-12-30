@@ -252,6 +252,10 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE bg_tasks ADD COLUMN notify_mode TEXT NOT NULL DEFAULT 'toast';
   `,
+  `
+  ALTER TABLE bg_reports ADD COLUMN last_nudge_at INTEGER;
+  CREATE INDEX IF NOT EXISTS idx_bg_reports_owner_created ON bg_reports(parent_session_id, created_at);
+  `,
 ];
 
 interface JobRow {
@@ -355,6 +359,7 @@ interface BgReportRow {
   next_attempt_at: number | null;
   accepted_at: number | null;
   consume_nudges: number;
+  last_nudge_at: number | null;
   consumed_at: number | null;
   read_at: number | null;
   reader_session_id: string | null;
@@ -418,6 +423,7 @@ function toBgReport(row: BgReportRow): BgReport {
     nextAttemptAt: row.next_attempt_at,
     acceptedAt: row.accepted_at,
     consumeNudges: row.consume_nudges,
+    lastNudgeAt: row.last_nudge_at,
     consumedAt: row.consumed_at,
     readAt: row.read_at,
     readerSessionId: row.reader_session_id,
@@ -1743,6 +1749,7 @@ export class Store {
       nextAttemptAt?: number | null;
       acceptedAt?: number | null;
       consumeNudges?: number;
+      lastNudgeAt?: number | null;
       consumedAt?: number | null;
       readAt?: number | null;
       readerSessionId?: string | null;
@@ -1773,6 +1780,7 @@ export class Store {
     set("next_attempt_at", patch.nextAttemptAt);
     set("accepted_at", patch.acceptedAt);
     set("consume_nudges", patch.consumeNudges);
+    set("last_nudge_at", patch.lastNudgeAt);
     set("consumed_at", patch.consumedAt);
     set("read_at", patch.readAt);
     set("reader_session_id", patch.readerSessionId);
@@ -1809,6 +1817,17 @@ export class Store {
       .query("UPDATE bg_reports SET delivery_state = 'pending' WHERE delivery_state = 'delivering'")
       .run();
     return Number(result.changes ?? 0);
+  }
+
+  countBgUnconsumed(ownerSessionId: string): number {
+    const row = this.db
+      .query(
+        `SELECT COUNT(*) AS n FROM bg_reports
+          WHERE parent_session_id = ? AND delivery_state = 'accepted'
+            AND consumed_at IS NULL AND read_at IS NULL`,
+      )
+      .get(ownerSessionId) as { n: number };
+    return Number(row.n ?? 0);
   }
 
   countBgReportsSince(ownerSessionId: string, since: number): number {

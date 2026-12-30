@@ -436,6 +436,7 @@ export interface BgReport {
   nextAttemptAt: number | null;
   acceptedAt: number | null;
   consumeNudges: number;
+  lastNudgeAt: number | null;
   consumedAt: number | null;
   readAt: number | null;
   readerSessionId: string | null;

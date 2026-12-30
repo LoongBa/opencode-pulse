@@ -160,8 +160,9 @@ export function extractArtifacts(text: string): string[] {
 
 export function renderBgResult(report: BgReport): string {
   const shortId = report.id.slice(-6);
+  const failure = report.failureClass ? ` failure=${report.failureClass}` : "";
   const lines = [
-    `[bg-result #${shortId}] ${report.childSessionId ?? "no-session"} status=${report.status} task=${report.taskId}`,
+    `[bg-result #${shortId}] ${report.childSessionId ?? "no-session"} status=${report.status}${failure} task=${report.taskId}`,
     `summary: ${report.summary}`,
   ];
   if (report.artifacts.length > 0) lines.push(`artifacts: ${report.artifacts.join(", ")}`);

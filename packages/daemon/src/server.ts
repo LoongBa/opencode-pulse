@@ -467,7 +467,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.2",
+          version: "2.9.3",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -741,7 +741,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       const bgCancelMatch = /^\/bg\/([^/]+)\/cancel$/.exec(pathname);
       if (bgCancelMatch && req.method === "POST") {
         const id = decodeURIComponent(bgCancelMatch[1] ?? "");
-        const report = bgRuntime.cancel(id);
+        const report = await bgRuntime.cancel(id);
         if (!report) return json({ ok: false, error: "task not found" }, 404);
         return json({ ok: true, report });
       }
