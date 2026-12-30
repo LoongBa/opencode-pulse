@@ -7,7 +7,8 @@ import type { OcCommandContext, OcToolDefinition } from "./loop-parse.ts";
 
 export interface BgToolService {
   spawn: (input: Record<string, unknown> & { sessionId: string }) => Promise<unknown>;
-  cancel: (taskId: string) => Promise<unknown>;
+  cancel: (taskId: string, ownerSessionId?: string) => Promise<unknown>;
+  send: (input: { taskId: string; prompt: string; deadlineMin?: number; ownerSessionId?: string }) => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -36,6 +37,7 @@ export function createHttpBgToolService(options: {
   const doFetch = options.fetchImpl ?? fetch;
   const request = async (path: string, init: RequestInit = {}): Promise<unknown> => {
     const response = await fetchWithRetry(doFetch, `${options.endpoint.baseUrl}${path}`, {
+      signal: init.signal ?? AbortSignal.timeout(10_000),
       ...init,
       headers: {
         "content-type": "application/json",
@@ -73,7 +75,13 @@ export function createHttpBgToolService(options: {
       };
       return request("/bg/spawn", { method: "POST", body: JSON.stringify(body) });
     },
-    cancel: (taskId) => request(`/bg/${encodeURIComponent(taskId)}/cancel`, { method: "POST" }),
+    cancel: (taskId, ownerSessionId) =>
+      request(`/bg/${encodeURIComponent(taskId)}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({ ownerSessionId }),
+      }),
+    send: (input) =>
+      request(`/bg/${encodeURIComponent(input.taskId)}/send`, { method: "POST", body: JSON.stringify(input) }),
     inbox: (sessionId) => request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId }) }),
   };
 }
@@ -122,10 +130,36 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
         required: ["taskId"],
         properties: { taskId: { type: "string" } },
       },
-      handler: async (input) => {
+      handler: async (input, context: OcCommandContext) => {
         const taskId = String(input.taskId ?? "");
         if (!taskId) return { ok: false, error: "缺少 taskId" };
-        return service.cancel(taskId);
+        return service.cancel(taskId, context.sessionId);
+      },
+    },
+    {
+      name: "bg_send",
+      description:
+        "向一个仍在运行的后台子会话追加一轮 prompt（不新建会话，上下文连续），用于线性多批任务：上一批结束后把下一批交给同一个子会话。只对 mode=multi 或尚未终态的任务有效；每次调用会重置该任务的 deadline。中途批次要求子会话输出 [pulse:progress]，最后一批输出 [pulse:done]。",
+      inputSchema: {
+        type: "object",
+        required: ["taskId", "prompt"],
+        properties: {
+          taskId: { type: "string" },
+          prompt: { type: "string" },
+          deadlineMin: { type: "number", description: "重置后的超时，默认 30 分钟" },
+        },
+      },
+      handler: async (input, context: OcCommandContext) => {
+        const taskId = String(input.taskId ?? "");
+        const prompt = String(input.prompt ?? "");
+        if (!taskId || !prompt) return { ok: false, error: "缺少 taskId 或 prompt" };
+        if (!context.sessionId) return { ok: false, error: "缺少会话上下文" };
+        return service.send({
+          taskId,
+          prompt,
+          deadlineMin: typeof input.deadlineMin === "number" ? input.deadlineMin : undefined,
+          ownerSessionId: context.sessionId,
+        });
       },
     },
     {

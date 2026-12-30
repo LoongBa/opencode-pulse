@@ -58,6 +58,7 @@ export interface BgRuntimeHandle {
     sourceRef?: string | null;
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
   cancel: (taskId: string) => Promise<BgReport | null>;
+  send: (input: { taskId: string; prompt: string; deadlineMin?: number }) => Promise<BgTask>;
   inbox: (sessionId: string) => BgReport[];
   readBy: (reportId: string, sessionId: string) => boolean;
 }
@@ -83,6 +84,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
   const toastEnabled = options.toast ?? process.env.PULSE_BG_TOAST !== "0";
   let lastToastState: string | null = null;
   const tickMs = options.tickMs ?? 15_000;
+  const retentionDays = Number(process.env.PULSE_BG_RETENTION_DAYS ?? "30");
   const deliverMs = options.deliverMs ?? 2_000;
 
   const service = options.service === undefined ? resolveOcService() : options.service;
@@ -442,6 +444,12 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
 
       await heartbeatProgress(at);
       await deliverNudges(at);
+      const lastPrune = Number(store.kvGet("bg_prune_at") ?? "0") || 0;
+      if (at - lastPrune > 3_600_000) {
+        const removed = store.pruneBg(at, retentionDays * 86_400_000);
+        if (removed > 0) log("info", "bg.pruned", { removed });
+        store.kvSet("bg_prune_at", String(at), at);
+      }
       store.kvSet("bg_tick_at", String(at), at);
     } finally {
       ticking = false;
@@ -651,6 +659,18 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     enabled,
     get capability() {
       return capability;
+    },
+    send: async (input: { taskId: string; prompt: string; deadlineMin?: number }) => {
+      const task = bg.canSend(input.taskId);
+      if (!task) throw new Error("任务不存在、已终态或没有子会话，无法追加");
+      if (!client || capability !== "ok") throw new Error("bg 降级：OC 服务不可用");
+      await client.prompt(task.childSessionId as string, {
+        text: input.prompt,
+        noReply: false,
+        delivery: "queue",
+      });
+      bg.markSent(task.id, input.prompt, input.deadlineMin);
+      return (store.getBgTask(task.id) ?? task) as BgTask;
     },
     cancel: async (taskId: string) => {
       const task = store.getBgTask(taskId);

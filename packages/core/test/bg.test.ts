@@ -188,6 +188,17 @@ describe("bg 服务", () => {
     expect(store.claimBgReport(report.id, 1_000)).toBe(false);
   });
 
+  test("pruneBg 只清理超期终态任务", () => {
+    const store = openStore();
+    const bg = new BgService({ store, now: () => 1_000, log: silentLog });
+    const done = bg.spawn({ idempotencyKey: "prune-1", ownerSessionId: "ses_p", prompt: "a" });
+    bg.finalize({ taskId: done.task.id, status: "completed", text: "pulse:done a", actor: "daemon" });
+    const active = bg.spawn({ idempotencyKey: "prune-2", ownerSessionId: "ses_p", prompt: "b" });
+    expect(store.pruneBg(1_000 + 31 * 86_400_000, 30 * 86_400_000)).toBe(1);
+    expect(store.getBgTask(done.task.id)).toBeNull();
+    expect(store.getBgTask(active.task.id)).not.toBeNull();
+    expect(store.listBgReports()).toHaveLength(0);
+  });
   test("inbox 只返回本人未读，并推进为已读", () => {
     const store = openStore();
     const bg = new BgService({ store, now: () => 1_000, log: silentLog });

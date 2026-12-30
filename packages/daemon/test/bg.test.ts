@@ -752,6 +752,43 @@ describe("bg runtime", () => {
     await flush();
     expect(desktop).toHaveLength(1);
   });
+  test("bg_send 向同一子会话追加一轮并重置 deadline", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const item = await bg.spawn({
+      idempotencyKey: "send-1",
+      ownerSessionId: "ses_owner",
+      prompt: "batch 1",
+      mode: "multi",
+      deadlineMin: 30,
+    });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+    const before = store.getBgTask(item.task.id)!.deadlineAt;
+
+    clock = 1_000 + 600_000;
+    const updated = await bg.send({ taskId: item.task.id, prompt: "batch 2", deadlineMin: 60 });
+    const sent = oc.promptCalls.filter((call) => call.sessionId === child).at(-1)!;
+    expect(sent.input.text).toBe("batch 2");
+    expect(sent.input.delivery).toBe("queue");
+    expect(sent.input.noReply).toBe(false);
+    expect(updated.deadlineAt).toBeGreaterThan(before);
+    expect(store.listBgJournal(item.task.id).some((row) => row.checkpoint === "send")).toBe(true);
+  });
+
+  test("已终态任务不允许 bg_send", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const item = await bg.spawn({ idempotencyKey: "send-2", ownerSessionId: "ses_owner", prompt: "a" });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+    oc.messages.set(child, [{ id: "m1", type: "assistant", text: "pulse:done a" }]);
+    oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: child } });
+    await flush();
+    await expect(bg.send({ taskId: item.task.id, prompt: "b" })).rejects.toThrow();
+  });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;
     const store = openStore();

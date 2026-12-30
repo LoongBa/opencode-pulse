@@ -1633,6 +1633,32 @@ export class Store {
     return Number(result.changes ?? 0) > 0;
   }
 
+  updateBgTaskDeadline(id: string, deadlineAt: number): boolean {
+    const result = this.db
+      .query("UPDATE bg_tasks SET deadline_at = ? WHERE id = ? AND status IN ('spawning','running')")
+      .run(deadlineAt, id);
+    return Number(result.changes ?? 0) > 0;
+  }
+
+  pruneBg(now: number, retentionMs: number): number {
+    const cutoff = now - retentionMs;
+    const terminal = this.db
+      .query(
+        `SELECT id FROM bg_tasks
+          WHERE status NOT IN ('spawning','running') AND COALESCE(finished_at, created_at) < ?`,
+      )
+      .all(cutoff) as Array<{ id: string }>;
+    if (terminal.length === 0) return 0;
+    const ids = terminal.map((row) => row.id);
+    const placeholders = ids.map(() => "?").join(",");
+    this.db.transaction(() => {
+      this.db.query(`DELETE FROM bg_journal WHERE task_id IN (${placeholders})`).run(...ids);
+      this.db.query(`DELETE FROM bg_reports WHERE task_id IN (${placeholders})`).run(...ids);
+      this.db.query(`DELETE FROM bg_tasks WHERE id IN (${placeholders})`).run(...ids);
+    })();
+    return ids.length;
+  }
+
   bumpBgProgress(id: string, count: number, at: number, index: number): void {
     this.db
       .query("UPDATE bg_tasks SET progress_count = ?, progress_at = ?, progress_index = ? WHERE id = ?")

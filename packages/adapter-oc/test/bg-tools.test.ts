@@ -76,6 +76,7 @@ describe("bg 工具映射", () => {
     const tools = createBgTools({
       spawn: async () => ({}),
       cancel: async () => ({}),
+      send: async () => ({}),
       inbox: async () => ({}),
     });
     const result = (await tools.find((tool) => tool.name === "bg_spawn")!.handler({ prompt: "do" }, {})) as {

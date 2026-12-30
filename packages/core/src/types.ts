@@ -389,6 +389,7 @@ export type BgCheckpoint =
   | "delivery-failed"
   | "dead"
   | "progress"
+  | "send"
   | "drift";
 
 export interface BgTask {

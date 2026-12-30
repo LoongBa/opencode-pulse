@@ -101,6 +101,21 @@ describe("bg 控制面路由", () => {
       expect(secondBody.task.id).toBe(firstBody.task.id);
 
       const taskId = firstBody.task.id;
+      const wrongOwner = await fetch(`${daemon.baseUrl}/bg/${taskId}/send`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ prompt: "next", ownerSessionId: "ses_other" }),
+      });
+      expect(wrongOwner.status).toBe(403);
+
+      const sent = await fetch(`${daemon.baseUrl}/bg/${taskId}/send`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ prompt: "next", ownerSessionId: "ses_owner" }),
+      });
+      expect(sent.status).toBe(200);
+      const sentBody = (await sent.json()) as { ok: boolean; task: { deadlineAt: number } };
+      expect(sentBody.ok).toBe(true);
       daemon.store.finishBgTask({
         taskId,
         status: "completed",

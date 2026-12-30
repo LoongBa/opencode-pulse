@@ -302,6 +302,26 @@ export class BgService {
     return result.report;
   }
 
+  canSend(taskId: string): BgTask | null {
+    const task = this.store.getBgTask(taskId);
+    if (!task) return null;
+    if (!isActiveBgStatus(task.status)) return null;
+    if (!task.childSessionId) return null;
+    return task;
+  }
+
+  markSent(taskId: string, prompt: string, deadlineMin?: number): void {
+    const at = this.now();
+    this.store.updateBgTaskDeadline(taskId, at + clampDeadline(deadlineMin) * 60_000);
+    this.store.appendBgJournal({
+      taskId,
+      checkpoint: "send",
+      at,
+      actor: "tool",
+      evidence: truncate(oneLine(prompt), 60),
+    });
+  }
+
   cancel(taskId: string): BgReport | null {
     const task = this.store.getBgTask(taskId);
     if (!task) return null;
