@@ -827,6 +827,37 @@ describe("bg runtime", () => {
     oc.handler?.({ type: "session.tool.success", created: 12_000, data: { sessionID: child, assistantMessageID: "msg_b" } });
     expect(store.getBgTask(item.task.id)?.lastMessageId).toBe("msg_b");
   });
+  test("bg_notify 投递到目标会话（queue、默认不唤醒）", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const result = await bg.notify({
+      fromSessionId: "ses_worker",
+      toSessionId: "ses_owner",
+      message: "完成：改完 3 个文件 | 证据: docs/a.md",
+    });
+    expect(result.delivered).toBe(true);
+    const call = oc.promptCalls.find((item) => item.sessionId === "ses_owner")!;
+    expect(call.input.delivery).toBe("queue");
+    expect(call.input.noReply).toBe(true);
+    expect(String(call.input.text)).toContain("[bg-notify] from=ses_worker");
+    expect(store.listBgNotices("ses_owner", 5)).toHaveLength(1);
+  });
+
+  test("bg_notify 目标不存在时不再重试", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const result = await bg.notify({
+      fromSessionId: "ses_worker",
+      toSessionId: "ses_missing",
+      message: "hello",
+    });
+    expect(result.delivered).toBe(false);
+    expect(store.listPendingBgNotices()).toHaveLength(0);
+  });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;
     const store = openStore();

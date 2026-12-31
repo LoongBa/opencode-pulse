@@ -80,6 +80,12 @@ export interface DaemonHandle {
     inbox: (sessionId: string) => unknown;
     readBy: (reportId: string, sessionId: string) => boolean;
     send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => Promise<unknown>;
+    notify: (input: {
+      fromSessionId: string | null;
+      toSessionId: string;
+      message: string;
+      noReply?: boolean;
+    }) => Promise<unknown>;
   };
 }
 
@@ -468,7 +474,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.6",
+          version: "2.9.7",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -744,7 +750,23 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           return json({ ok: false, error: (error as Error).message }, 503);
         }
       }
-      const bgCancelMatch = /^\/bg\/([^/]+)\/cancel$/.exec(pathname);
+      if (pathname === "/bg/notify" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as
+          | { toSessionId?: string; message?: string; noReply?: boolean; fromSessionId?: string }
+          | null;
+        const toSessionId = typeof body?.toSessionId === "string" ? body.toSessionId : "";
+        const message = typeof body?.message === "string" ? body.message : "";
+        if (!toSessionId.startsWith("ses_") || message.trim() === "") {
+          return json({ ok: false, error: "toSessionId(ses_*) 与 message 必填" }, 400);
+        }
+        const result = await bgRuntime.notify({
+          fromSessionId: typeof body?.fromSessionId === "string" ? body.fromSessionId : null,
+          toSessionId,
+          message,
+          noReply: body?.noReply !== false,
+        });
+        return json({ ok: true, ...result });
+      }      const bgCancelMatch = /^\/bg\/([^/]+)\/cancel$/.exec(pathname);
       if (bgCancelMatch && req.method === "POST") {
         const id = decodeURIComponent(bgCancelMatch[1] ?? "");
         const body = (await req.json().catch(() => null)) as { ownerSessionId?: string } | null;
@@ -837,6 +859,12 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       readBy: (reportId: string, sessionId: string) => bgRuntime.readBy(reportId, sessionId),
       send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) =>
         bgRuntime.send(input),
+      notify: (input: {
+        fromSessionId: string | null;
+        toSessionId: string;
+        message: string;
+        noReply?: boolean;
+      }) => bgRuntime.notify(input),
     },
     stop: async () => {
       clearInterval(heartbeat);

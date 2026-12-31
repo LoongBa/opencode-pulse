@@ -1,10 +1,12 @@
 import {
   BG_PROGRESS_MAX,
   BgService,
+  bgId,
   hashKey,
   isTerminalBgStatus,
   parseDoneMarker,
   parseProgressMarkers,
+  renderBgNotice,
   renderBgProgress,
   renderBgResult,
   spawnPlatformNotify,
@@ -60,6 +62,12 @@ export interface BgRuntimeHandle {
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
   cancel: (taskId: string) => Promise<BgReport | null>;
   send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => Promise<BgTask>;
+  notify: (input: {
+    fromSessionId: string | null;
+    toSessionId: string;
+    message: string;
+    noReply?: boolean;
+  }) => Promise<{ id: string; delivered: boolean }>;
   inbox: (sessionId: string) => BgReport[];
   readBy: (reportId: string, sessionId: string) => boolean;
 }
@@ -463,6 +471,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
 
       await heartbeatProgress(at);
       await deliverNudges(at);
+      await deliverPendingNotices();
       const lastPrune = Number(store.kvGet("bg_prune_at") ?? "0") || 0;
       if (at - lastPrune > 3_600_000) {
         const removed = store.pruneBg(at, retentionDays * 86_400_000);
@@ -522,6 +531,47 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       } catch (error) {
         log("warn", "bg.nudge_failed", { reportId: report.id, error: (error as Error).message });
       }
+    }
+  };
+
+  const deliverNotice = async (notice: {
+    id: string;
+    fromSessionId: string | null;
+    toSessionId: string;
+    message: string;
+    noReply: boolean;
+    attempts: number;
+  }): Promise<boolean> => {
+    if (!client || capability !== "ok") return false;
+    const target = await client.getSession(notice.toSessionId).catch((error: Error) => {
+      log("debug", "bg.notice_probe_error", { id: notice.id, error: error.message });
+      return undefined;
+    });
+    if (target === undefined) return false;
+    if (target === null) {
+      store.failBgNoticePermanently(notice.id, "target session not found");
+      log("warn", "bg.notice_target_lost", { id: notice.id, to: notice.toSessionId });
+      return false;
+    }
+    try {
+      await client.prompt(notice.toSessionId, {
+        text: renderBgNotice({ fromSessionId: notice.fromSessionId, message: notice.message }),
+        noReply: notice.noReply,
+        delivery: "queue",
+      });
+      store.markBgNoticeDelivered(notice.id, now());
+      return true;
+    } catch (error) {
+      store.markBgNoticeFailed(notice.id, (error as Error).message);
+      log("warn", "bg.notice_failed", { id: notice.id, error: (error as Error).message });
+      return false;
+    }
+  };
+
+  const deliverPendingNotices = async (): Promise<void> => {
+    if (!client || capability !== "ok") return;
+    for (const notice of store.listPendingBgNotices()) {
+      await deliverNotice(notice);
     }
   };
 
@@ -678,6 +728,27 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     enabled,
     get capability() {
       return capability;
+    },
+    notify: async (input) => {
+      const at = now();
+      const id = bgId("bgn");
+      store.insertBgNotice({
+        id,
+        fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId,
+        message: input.message.slice(0, 400),
+        noReply: input.noReply !== false,
+        createdAt: at,
+      });
+      const delivered = await deliverNotice({
+        id,
+        fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId,
+        message: input.message,
+        noReply: input.noReply !== false,
+        attempts: 0,
+      });
+      return { id, delivered };
     },
     send: async (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => {
       const task = bg.canSend(input.taskId);

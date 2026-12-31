@@ -9,6 +9,7 @@ export interface BgToolService {
   spawn: (input: Record<string, unknown> & { sessionId: string }) => Promise<unknown>;
   cancel: (taskId: string, ownerSessionId?: string) => Promise<unknown>;
   send: (input: { taskId: string; prompt: string; deadlineMin?: number; ownerSessionId?: string; idempotencyKey?: string }) => Promise<unknown>;
+  notify: (input: { toSessionId: string; message: string; noReply?: boolean; fromSessionId?: string }) => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -82,6 +83,7 @@ export function createHttpBgToolService(options: {
       }),
     send: (input) =>
       request(`/bg/${encodeURIComponent(input.taskId)}/send`, { method: "POST", body: JSON.stringify(input) }),
+    notify: (input) => request("/bg/notify", { method: "POST", body: JSON.stringify(input) }),
     inbox: (sessionId) => request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId }) }),
   };
 }
@@ -173,6 +175,32 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
         const sessionId = context.sessionId ?? "";
         if (!sessionId) return { ok: false, error: "缺少会话上下文" };
         return service.inbox(sessionId);
+      },
+    },
+    {
+      name: "bg_notify",
+      description:
+        "向另一个已知会话主动上报一段信息（跨会话自愿回传，带台账、可重试、默认不唤醒对方）。用于：你被某个 orchestrator 会话派活，完成后（含失败）向它回传结论与证据。正文请含：本会话 ID、结论一行、证据锚点（路径/commit/run ID），失败时附错误原文与版本约束。与 bg_spawn 的区别：bg_spawn 是平台保证终态必达，bg_notify 是主动上报。",
+      inputSchema: {
+        type: "object",
+        required: ["toSessionId", "message"],
+        properties: {
+          toSessionId: { type: "string", description: "目标会话 ID（ses_ 开头）" },
+          message: { type: "string", description: "一行结论 + 证据锚点；上限 400 字" },
+          noReply: { type: "boolean", description: "默认 true（不唤醒对方）；需要对方立刻处理时传 false" },
+        },
+      },
+      handler: async (input, context: OcCommandContext) => {
+        const toSessionId = String(input.toSessionId ?? "");
+        const message = String(input.message ?? "");
+        if (!toSessionId.startsWith("ses_")) return { ok: false, error: "toSessionId 必须是 ses_ 开头的会话 ID" };
+        if (!message) return { ok: false, error: "message 不能为空" };
+        return service.notify({
+          toSessionId,
+          message,
+          noReply: input.noReply !== false,
+          fromSessionId: context.sessionId,
+        });
       },
     },
   ];

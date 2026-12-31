@@ -259,6 +259,20 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE bg_tasks ADD COLUMN last_send_hash TEXT;
   `,
+  `
+  CREATE TABLE IF NOT EXISTS bg_notices (
+    id TEXT PRIMARY KEY,
+    from_session_id TEXT,
+    to_session_id TEXT NOT NULL,
+    message TEXT NOT NULL,
+    no_reply INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    delivered_at INTEGER,
+    last_error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_bg_notices_pending ON bg_notices(delivered_at, created_at);
+  `,
 ];
 
 interface JobRow {
@@ -1636,6 +1650,100 @@ export class Store {
       )
       .run(childSessionId, at, at, id);
     return Number(result.changes ?? 0) > 0;
+  }
+
+  insertBgNotice(notice: {
+    id: string;
+    fromSessionId: string | null;
+    toSessionId: string;
+    message: string;
+    noReply: boolean;
+    createdAt: number;
+  }): void {
+    this.db
+      .query(
+        `INSERT INTO bg_notices (id, from_session_id, to_session_id, message, no_reply, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        notice.id,
+        notice.fromSessionId,
+        notice.toSessionId,
+        notice.message,
+        notice.noReply ? 1 : 0,
+        notice.createdAt,
+      );
+  }
+
+  listPendingBgNotices(limit = 20): Array<{
+    id: string;
+    fromSessionId: string | null;
+    toSessionId: string;
+    message: string;
+    noReply: boolean;
+    attempts: number;
+  }> {
+    const rows = this.db
+      .query(
+        `SELECT id, from_session_id AS fromSessionId, to_session_id AS toSessionId, message,
+                no_reply AS noReply, attempts
+           FROM bg_notices
+          WHERE delivered_at IS NULL AND attempts < 3
+          ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(limit) as Array<{
+      id: string;
+      fromSessionId: string | null;
+      toSessionId: string;
+      message: string;
+      noReply: number;
+      attempts: number;
+    }>;
+    return rows.map((row) => ({
+      id: row.id,
+      fromSessionId: row.fromSessionId,
+      toSessionId: row.toSessionId,
+      message: row.message,
+      noReply: row.noReply === 1,
+      attempts: row.attempts,
+    }));
+  }
+
+  markBgNoticeDelivered(id: string, at: number): void {
+    this.db.query("UPDATE bg_notices SET delivered_at = ?, attempts = attempts + 1 WHERE id = ?").run(at, id);
+  }
+
+  failBgNoticePermanently(id: string, error: string): void {
+    this.db
+      .query("UPDATE bg_notices SET attempts = 3, last_error = ? WHERE id = ?")
+      .run(error.slice(0, 200), id);
+  }
+
+  markBgNoticeFailed(id: string, error: string): void {
+    this.db
+      .query("UPDATE bg_notices SET attempts = attempts + 1, last_error = ? WHERE id = ?")
+      .run(error.slice(0, 200), id);
+  }
+
+  listBgNotices(toSessionId: string, limit = 20): Array<{
+    id: string;
+    fromSessionId: string | null;
+    message: string;
+    deliveredAt: number | null;
+    createdAt: number;
+  }> {
+    return this.db
+      .query(
+        `SELECT id, from_session_id AS fromSessionId, message, delivered_at AS deliveredAt, created_at AS createdAt
+           FROM bg_notices WHERE to_session_id = ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(toSessionId, limit) as Array<{
+      id: string;
+      fromSessionId: string | null;
+      message: string;
+      deliveredAt: number | null;
+      createdAt: number;
+    }>;
   }
 
   setBgTaskSendHash(id: string, hash: string): void {

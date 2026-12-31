@@ -119,6 +119,23 @@ describe("bg 控制面路由", () => {
       });
       expect(sent.status).toBe(200);
 
+      const badNotify = await fetch(`${daemon.baseUrl}/bg/notify`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ toSessionId: "bad", message: "x" }),
+      });
+      expect(badNotify.status).toBe(400);
+
+      const okNotify = await fetch(`${daemon.baseUrl}/bg/notify`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ toSessionId: "ses_owner", message: "done | docs/a.md", fromSessionId: "ses_worker" }),
+      });
+      expect(okNotify.status).toBe(200);
+      const notifyBody = (await okNotify.json()) as { ok: boolean; delivered: boolean };
+      expect(notifyBody.ok).toBe(true);
+      expect(notifyBody.delivered).toBe(true);
+
       daemon.store.finishBgTask({
         taskId,
         status: "completed",

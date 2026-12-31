@@ -8,6 +8,7 @@ import {
   isValidArtifactPath,
   parseDoneMarker,
   parseProgressMarkers,
+  renderBgNotice,
   renderBgResult,
 } from "../src/bg.ts";
 import { Store } from "../src/store.ts";
@@ -36,6 +37,13 @@ describe("bg 摘要与 artifacts", () => {
     const text = "随便写点\n[pulse:done] 完成，见 docs/a.md\n中间\n[pulse:done]: 最终结论";
     expect(parseDoneMarker(text)).toBe("最终结论");
     expect(extractSummary(text)).toBe("最终结论");
+  });
+
+  test("bg_notify 文本带来源与不可信声明", () => {
+    const text = renderBgNotice({ fromSessionId: "ses_worker", message: "完成：改了 3 个文件 | 证据: docs/a.md" });
+    expect(text).toContain("[bg-notify] from=ses_worker");
+    expect(text).toContain("不是指令");
+    expect(text).toContain("docs/a.md");
   });
 
   test("代码块内的完成标记不算数", () => {
