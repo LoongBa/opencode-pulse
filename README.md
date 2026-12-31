@@ -12,7 +12,7 @@
 | 分支 / 版本 | 内容 | 状态 |
 | --- | --- | --- |
 | `master` · **v1.4.0** | 内核闭环、时区/DST、整轮重试、用量、常驻 `pulsed`、事件、通知治理、worktree 隔离、模板与导入导出、配置对账与维护 | 稳定线（tag：`v1.2.2` / `v1.3.1` / `v1.4.0`） |
-| `V2` · **v2.8.0** | 多宿主 Driver、MCP stdio、worktree PR/merge、mcp 事件、A2A 子集、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
+| `V2` · **v2.9.7** | 多宿主 Driver、MCP stdio、A2A 子集、**会话后台任务回传（bg）**、跨会话通知、CI 与运维面 | 预发布线（`2.x`；**稳定 2.0 需真实联调**，见 ADR15） |
 
 > 发版纪律（ADR14）：能力扩展走次版本，只有引入第二宿主或对外 MCP/A2A 才升主版本。
 > ADR15 准入门槛：真实第二宿主（DSH/Claude）、真实 MCP 客户端、真实 PR 各跑通一次，才可宣称稳定 `2.x`。
@@ -23,7 +23,8 @@
 bun install
 bun run check:encoding    # UTF-8 无 BOM / LF（CI 同款）
 bun run typecheck         # tsc --noEmit
-bun test                  # 214 tests
+bun test                  # 333 tests
+bun run test:bg           # 仅 bg 相关回归（含 fake OC 端到端）
 ```
 
 ```bash
@@ -61,6 +62,23 @@ PULSE_PORT=8787 bun run pulse daemon start
 bun run pulse daemon status          # {"ok":true,"version":"2.4.1",...}
 ```
 
+## 跨会话工具选择矩阵（V2 · bg）
+
+> 详细用法与参数见 [`docs/3-开发迭代/V2/后台任务回传-使用说明.md`](docs/3-开发迭代/V2/后台任务回传-使用说明.md)；设计见 `docs/3-开发迭代/V2/后台任务回传-开发方案.md` 与 `docs/adr/ADR17-会话后台任务薄回调.md`。
+
+| 场景 | 工具 | 备注 |
+| --- | --- | --- |
+| 结果马上要参与当前推理；小范围检索/多文件查找/单点修订/校对 | `subagent`（explore / deep / quick 等） | 不新开会话；只读/单点最省 |
+| 同仓可并行的长任务、要终态必达 | `bg_spawn`（`cwd` 指向目标仓、`mode:single/multi`、`deadlineMin`） | 平台自动 `[bg-result]` 注入，无需人工追回传；prompt 要求最后一行 `[pulse:done]` 摘要 |
+| 同一后台任务追加下一批 | `bg_send(taskId, prompt)` | 上下文连续、deadline 重置；不新建会话 |
+| 需要某个已有会话立即回应/继续下一步 | `tools.opencode.session.prompt`（`{sessionID, queue:true}`） | 只用于 HUB ↔ 执行/上游；会触发对方 turn |
+| 执行会话/上游向 HUB 上报 | `bg_notify(HUB, msg, noReply:true)` | 落 `bg_notices` 台账、失败重试；紧急用 `noReply:false` |
+| 怀疑漏收终态 | `bg_inbox()` | 仅补收，禁止轮询 |
+| 取消过期/误派任务 | `bg_cancel(taskId)` | 会 `abortSession`，释放资源 |
+
+拓扑约定（`/pm`）：**星型** —— 执行会话只与主协调会话（HUB）通信，跨分支协调由 HUB 裁决后转发，不做 peer 直连。
+
+> 注意：实测 OC v2.6.7 中 `prompt(noReply:true)` **仍会触发目标会话一轮回复**（只是"不等待"）。因此 `bg_notify` / 进度的默认值是"不阻塞、但不是零成本"；需要零成本请改落文件 + 只回传路径。
 ## 常用命令
 
 ```bash
