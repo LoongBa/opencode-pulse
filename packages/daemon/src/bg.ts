@@ -70,7 +70,7 @@ export interface BgRuntimeHandle {
     title?: string;
     mode?: "single" | "multi" | "watch";
     deadlineMin?: number;
-  }) => Promise<BgTask>;
+  }) => Promise<{ task: BgTask; duplicated: boolean }>;
   list: (ownerSessionId?: string) => Array<{
     id: string;
     status: string;
@@ -767,7 +767,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         childToTask.set(input.childSessionId, result.task.id);
         lastTouchAt.set(result.task.id, now());
       }
-      return (store.getBgTask(result.task.id) ?? result.task) as BgTask;
+      return { task: (store.getBgTask(result.task.id) ?? result.task) as BgTask, duplicated: result.duplicated };
     },
     list: (ownerSessionId?: string) =>
       store.listBgTasks(ownerSessionId ? { ownerSessionId } : {}).map((task) => ({

@@ -154,9 +154,22 @@ describe("bg 控制面路由", () => {
         body: JSON.stringify({ childSessionId: "ses_exec", ownerSessionId: "ses_owner", title: "exec" }),
       });
       expect(attachOk.status).toBe(200);
-      const attachBody = (await attachOk.json()) as { task: { mode: string; status: string } };
+      const attachBody = (await attachOk.json()) as {
+        task: { id: string; mode: string; status: string };
+        duplicated: boolean;
+      };
       expect(attachBody.task.mode).toBe("watch");
       expect(attachBody.task.status).toBe("running");
+      expect(attachBody.duplicated).toBe(false);
+
+      const attachAgain = await fetch(`${daemon.baseUrl}/bg/attach`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ childSessionId: "ses_exec", ownerSessionId: "ses_owner" }),
+      });
+      const attachAgainBody = (await attachAgain.json()) as { task: { id: string }; duplicated: boolean };
+      expect(attachAgainBody.duplicated).toBe(true);
+      expect(attachAgainBody.task.id).toBe(attachBody.task.id);
 
       daemon.store.finishBgTask({
         taskId,

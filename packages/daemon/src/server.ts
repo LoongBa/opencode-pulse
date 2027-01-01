@@ -90,7 +90,7 @@ export interface DaemonHandle {
       title?: string;
       mode?: "single" | "multi" | "watch";
       deadlineMin?: number;
-    }) => Promise<unknown>;
+    }) => Promise<{ task: unknown; duplicated: boolean }>;
     list: (ownerSessionId?: string) => Array<unknown>;
     notify: (input: {
       fromSessionId: string | null;
@@ -490,7 +490,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.8",
+          version: "2.9.9",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -781,14 +781,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           return json({ ok: false, error: "childSessionId 与 ownerSessionId 必填（ses_*）" }, 400);
         }
         try {
-          const task = await bgRuntime.attach({
+          const attached = await bgRuntime.attach({
             childSessionId,
             ownerSessionId,
             title: typeof body?.title === "string" ? body.title : undefined,
             mode: body?.mode === "multi" || body?.mode === "single" ? body.mode : "watch",
             deadlineMin: typeof body?.deadlineMin === "number" ? body.deadlineMin : undefined,
           });
-          return json({ ok: true, task });
+          return json({ ok: true, task: attached.task, duplicated: attached.duplicated });
         } catch (error) {
           return json({ ok: false, error: (error as Error).message }, 409);
         }

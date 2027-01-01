@@ -867,9 +867,15 @@ describe("bg runtime", () => {
     const oc = fakeOc();
     oc.sessions.add("ses_existing");
     const bg = await runtime(store, oc);
-    const task = await bg.attach({ childSessionId: "ses_existing", ownerSessionId: "ses_owner", title: "exec session" });
+    const attached = await bg.attach({ childSessionId: "ses_existing", ownerSessionId: "ses_owner", title: "exec session" });
+    const task = attached.task;
+    expect(attached.duplicated).toBe(false);
     expect(task.mode).toBe("watch");
     expect(task.status).toBe("running");
+
+    const again = await bg.attach({ childSessionId: "ses_existing", ownerSessionId: "ses_owner" });
+    expect(again.duplicated).toBe(true);
+    expect(again.task.id).toBe(task.id);
 
     oc.messages.set("ses_existing", [{ id: "m_done", type: "assistant", text: "全部改完，见 docs/a.md" }]);
     oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: "ses_existing" } });
