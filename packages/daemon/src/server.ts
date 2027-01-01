@@ -60,6 +60,10 @@ export interface DaemonOptions {
     maxUnread?: number;
     quotaPerHour?: number;
     retryLimit?: number;
+    progressIntervalSec?: number;
+    progressMax?: number;
+    circuitPer5Min?: number;
+    notifyDesktop?: (title: string, message: string) => Promise<boolean>;
   };
 }
 
@@ -80,6 +84,14 @@ export interface DaemonHandle {
     inbox: (sessionId: string) => unknown;
     readBy: (reportId: string, sessionId: string) => boolean;
     send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => Promise<unknown>;
+    attach: (input: {
+      childSessionId: string;
+      ownerSessionId: string;
+      title?: string;
+      mode?: "single" | "multi" | "watch";
+      deadlineMin?: number;
+    }) => Promise<unknown>;
+    list: (ownerSessionId?: string) => Array<unknown>;
     notify: (input: {
       fromSessionId: string | null;
       toSessionId: string;
@@ -255,6 +267,10 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     maxUnread: options.bg?.maxUnread,
     quotaPerHour: options.bg?.quotaPerHour,
     retryLimit: options.bg?.retryLimit,
+    progressIntervalSec: options.bg?.progressIntervalSec,
+    progressMax: options.bg?.progressMax,
+    circuitPer5Min: options.bg?.circuitPer5Min,
+    notifyDesktop: options.bg?.notifyDesktop,
   });
 
   const loadJobs = (): PulseJob[] => loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]).jobs;
@@ -474,7 +490,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.7",
+          version: "2.9.8",
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -744,15 +760,41 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
             deadlineMin: typeof body.deadlineMin === "number" ? body.deadlineMin : undefined,
             source,
             sourceRef: typeof body.sourceRef === "string" ? body.sourceRef : null,
+            requireMarker: body.requireMarker !== false,
           });
           return json({ ok: true, task: result.task, duplicated: result.duplicated });
         } catch (error) {
           return json({ ok: false, error: (error as Error).message }, 503);
         }
       }
-      if (pathname === "/bg/notify" && req.method === "POST") {
+      if (pathname === "/bg/list" && req.method === "GET") {
+        const owner = url.searchParams.get("ownerSessionId") ?? undefined;
+        return json({ ok: true, tasks: bgRuntime.list(owner) });
+      }
+      if (pathname === "/bg/attach" && req.method === "POST") {
         const body = (await req.json().catch(() => null)) as
-          | { toSessionId?: string; message?: string; noReply?: boolean; fromSessionId?: string }
+          | { childSessionId?: string; ownerSessionId?: string; title?: string; mode?: string; deadlineMin?: number }
+          | null;
+        const childSessionId = typeof body?.childSessionId === "string" ? body.childSessionId : "";
+        const ownerSessionId = typeof body?.ownerSessionId === "string" ? body.ownerSessionId : "";
+        if (!childSessionId.startsWith("ses_") || !ownerSessionId.startsWith("ses_")) {
+          return json({ ok: false, error: "childSessionId 与 ownerSessionId 必填（ses_*）" }, 400);
+        }
+        try {
+          const task = await bgRuntime.attach({
+            childSessionId,
+            ownerSessionId,
+            title: typeof body?.title === "string" ? body.title : undefined,
+            mode: body?.mode === "multi" || body?.mode === "single" ? body.mode : "watch",
+            deadlineMin: typeof body?.deadlineMin === "number" ? body.deadlineMin : undefined,
+          });
+          return json({ ok: true, task });
+        } catch (error) {
+          return json({ ok: false, error: (error as Error).message }, 409);
+        }
+      }      if (pathname === "/bg/notify" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as
+          | { toSessionId?: string; message?: string; noReply?: boolean; fromSessionId?: string; taskId?: string }
           | null;
         const toSessionId = typeof body?.toSessionId === "string" ? body.toSessionId : "";
         const message = typeof body?.message === "string" ? body.message : "";
@@ -764,6 +806,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           toSessionId,
           message,
           noReply: body?.noReply !== false,
+          taskId: typeof body?.taskId === "string" ? body.taskId : undefined,
         });
         return json({ ok: true, ...result });
       }      const bgCancelMatch = /^\/bg\/([^/]+)\/cancel$/.exec(pathname);
@@ -859,6 +902,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       readBy: (reportId: string, sessionId: string) => bgRuntime.readBy(reportId, sessionId),
       send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) =>
         bgRuntime.send(input),
+      attach: (input: {
+        childSessionId: string;
+        ownerSessionId: string;
+        title?: string;
+        mode?: "single" | "multi" | "watch";
+        deadlineMin?: number;
+      }) => bgRuntime.attach(input),
+      list: (ownerSessionId?: string) => bgRuntime.list(ownerSessionId),
       notify: (input: {
         fromSessionId: string | null;
         toSessionId: string;

@@ -8,6 +8,7 @@ import {
   isValidArtifactPath,
   parseDoneMarker,
   parseProgressMarkers,
+  ensureDoneMarker,
   renderBgNotice,
   renderBgResult,
 } from "../src/bg.ts";
@@ -39,6 +40,18 @@ describe("bg 摘要与 artifacts", () => {
     expect(extractSummary(text)).toBe("最终结论");
   });
 
+  test("ensureDoneMarker 只补一次；notice 超长截断有提示", () => {
+    const prompt = "做点事";
+    const once = ensureDoneMarker(prompt);
+    expect(once).toContain("[pulse:done]");
+    expect(ensureDoneMarker(once)).toBe(once);
+
+    const long = "x".repeat(900);
+    const text = renderBgNotice({ fromSessionId: "ses_a", message: long, taskId: "bg_1" });
+    expect(text).toContain("task=bg_1");
+    expect(text).toContain("已截断");
+    expect(text.length).toBeLessThan(700);
+  });
   test("bg_notify 文本带来源与不可信声明", () => {
     const text = renderBgNotice({ fromSessionId: "ses_worker", message: "完成：改了 3 个文件 | 证据: docs/a.md" });
     expect(text).toContain("[bg-notify] from=ses_worker");

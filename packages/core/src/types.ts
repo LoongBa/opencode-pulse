@@ -356,7 +356,7 @@ export type BgTaskStatus =
   | "canceled"
   | "orphaned";
 
-export type BgMode = "single" | "multi";
+export type BgMode = "single" | "multi" | "watch";
 
 export type BgProgressMode = "off" | "heartbeat" | "report" | "both";
 

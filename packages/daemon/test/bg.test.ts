@@ -118,6 +118,7 @@ async function runtime(store: Store, oc: FakeOc, overrides: Record<string, unkno
     maxUnread: 10,
     quotaPerHour: 100,
     retryLimit: 5,
+    notifyDesktop: async () => true,
     ...overrides,
   });
   runtimes.push(handle);
@@ -138,7 +139,9 @@ describe("bg runtime", () => {
     const result = await bg.spawn({ idempotencyKey: "k1", ownerSessionId: "ses_owner", prompt: "do it" });
     expect(result.duplicated).toBe(false);
     expect(oc.created[0]?.parentID).toBe("ses_owner");
-    expect(oc.promptCalls[0]?.input).toMatchObject({ text: "do it", delivery: "queue" });
+    expect(oc.promptCalls[0]?.input.delivery).toBe("queue");
+    expect(String(oc.promptCalls[0]?.input.text).startsWith("do it")).toBe(true);
+    expect(String(oc.promptCalls[0]?.input.text)).toContain("[pulse:done]");
     expect(store.getBgTask(result.task.id)?.status).toBe("running");
   });
 
@@ -857,6 +860,36 @@ describe("bg runtime", () => {
     });
     expect(result.delivered).toBe(false);
     expect(store.listPendingBgNotices()).toHaveLength(0);
+  });
+  test("bg_attach watch：空闲即把最终回复回传给 owner", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    oc.sessions.add("ses_existing");
+    const bg = await runtime(store, oc);
+    const task = await bg.attach({ childSessionId: "ses_existing", ownerSessionId: "ses_owner", title: "exec session" });
+    expect(task.mode).toBe("watch");
+    expect(task.status).toBe("running");
+
+    oc.messages.set("ses_existing", [{ id: "m_done", type: "assistant", text: "全部改完，见 docs/a.md" }]);
+    oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: "ses_existing" } });
+    await flush();
+    expect(store.getBgTask(task.id)?.status).toBe("completed");
+    const report = store.getBgReportByTask(task.id)!;
+    expect(report.summary).toContain("全部改完");
+    expect(report.artifacts).toContain("docs/a.md");
+  });
+
+  test("bg_list 返回紧凑盘点（不含结果内容）", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    await bg.spawn({ idempotencyKey: "list-1", ownerSessionId: "ses_owner", prompt: "任务甲" });
+    const rows = bg.list("ses_owner");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.title).toContain("任务甲");
+    expect(JSON.stringify(rows[0])).not.toContain("summary");
   });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;

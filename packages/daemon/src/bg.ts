@@ -2,6 +2,7 @@ import {
   BG_PROGRESS_MAX,
   BgService,
   bgId,
+  ensureDoneMarker,
   hashKey,
   isTerminalBgStatus,
   parseDoneMarker,
@@ -53,7 +54,8 @@ export interface BgRuntimeHandle {
     cwd?: string | null;
     agent?: string | null;
     model?: string | null;
-    mode?: "single" | "multi";
+    mode?: "single" | "multi" | "watch";
+    requireMarker?: boolean;
     notify?: "off" | "toast" | "desktop" | "both";
     progress?: "off" | "heartbeat" | "report" | "both";
     deadlineMin?: number;
@@ -62,11 +64,27 @@ export interface BgRuntimeHandle {
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
   cancel: (taskId: string) => Promise<BgReport | null>;
   send: (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => Promise<BgTask>;
+  attach: (input: {
+    childSessionId: string;
+    ownerSessionId: string;
+    title?: string;
+    mode?: "single" | "multi" | "watch";
+    deadlineMin?: number;
+  }) => Promise<BgTask>;
+  list: (ownerSessionId?: string) => Array<{
+    id: string;
+    status: string;
+    ownerSessionId: string;
+    childSessionId: string | null;
+    title: string;
+    updatedAt: number;
+  }>;
   notify: (input: {
     fromSessionId: string | null;
     toSessionId: string;
     message: string;
     noReply?: boolean;
+    taskId?: string;
   }) => Promise<{ id: string; delivered: boolean }>;
   inbox: (sessionId: string) => BgReport[];
   readBy: (reportId: string, sessionId: string) => boolean;
@@ -338,6 +356,10 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         finish(taskId, "failed", "no-output", undefined, "watchdog");
         return;
       }
+      if (task.mode === "watch") {
+        finish(taskId, "completed", null, last.text, "watch");
+        return;
+      }
       const done = parseDoneMarker(last.text);
       if (task.mode === "single") {
         finish(taskId, done !== null ? "completed" : "unverified", done !== null ? null : "no-marker", last.text, "daemon");
@@ -541,6 +563,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     message: string;
     noReply: boolean;
     attempts: number;
+    taskId?: string | null;
   }): Promise<boolean> => {
     if (!client || capability !== "ok") return false;
     const target = await client.getSession(notice.toSessionId).catch((error: Error) => {
@@ -555,7 +578,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     }
     try {
       await client.prompt(notice.toSessionId, {
-        text: renderBgNotice({ fromSessionId: notice.fromSessionId, message: notice.message }),
+        text: renderBgNotice({ fromSessionId: notice.fromSessionId, message: notice.message, taskId: notice.taskId ?? null }),
         noReply: notice.noReply,
         delivery: "queue",
       });
@@ -729,7 +752,32 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
     get capability() {
       return capability;
     },
-    notify: async (input) => {
+    attach: async (input: {
+      childSessionId: string;
+      ownerSessionId: string;
+      title?: string;
+      mode?: "single" | "multi" | "watch";
+      deadlineMin?: number;
+    }) => {
+      if (!client || capability !== "ok") throw new Error("bg 降级：OC 服务不可用");
+      const session = await client.getSession(input.childSessionId);
+      if (!session) throw new Error("目标会话不存在");
+      const result = bg.attach(input);
+      if (!result.duplicated) {
+        childToTask.set(input.childSessionId, result.task.id);
+        lastTouchAt.set(result.task.id, now());
+      }
+      return (store.getBgTask(result.task.id) ?? result.task) as BgTask;
+    },
+    list: (ownerSessionId?: string) =>
+      store.listBgTasks(ownerSessionId ? { ownerSessionId } : {}).map((task) => ({
+        id: task.id,
+        status: task.status,
+        ownerSessionId: task.ownerSessionId,
+        childSessionId: task.childSessionId,
+        title: task.prompt.replace(/\s+/g, " ").slice(0, 60),
+        updatedAt: task.finishedAt ?? task.lastEventAt ?? task.createdAt,
+      })),    notify: async (input) => {
       const at = now();
       const id = bgId("bgn");
       store.insertBgNotice({
@@ -803,7 +851,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         childToTask.set(session.id, result.task.id);
         lastTouchAt.set(result.task.id, now());
         await client.prompt(session.id, {
-          text: input.prompt,
+          text: input.requireMarker === false ? input.prompt : ensureDoneMarker(input.prompt),
           noReply: false,
           delivery: "queue",
           agent: input.agent ?? undefined,

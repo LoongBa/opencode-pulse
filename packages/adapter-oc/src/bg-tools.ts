@@ -9,7 +9,15 @@ export interface BgToolService {
   spawn: (input: Record<string, unknown> & { sessionId: string }) => Promise<unknown>;
   cancel: (taskId: string, ownerSessionId?: string) => Promise<unknown>;
   send: (input: { taskId: string; prompt: string; deadlineMin?: number; ownerSessionId?: string; idempotencyKey?: string }) => Promise<unknown>;
-  notify: (input: { toSessionId: string; message: string; noReply?: boolean; fromSessionId?: string }) => Promise<unknown>;
+  notify: (input: { toSessionId: string; message: string; noReply?: boolean; fromSessionId?: string; taskId?: string }) => Promise<unknown>;
+  attach: (input: {
+    childSessionId: string;
+    ownerSessionId: string;
+    title?: string;
+    mode?: string;
+    deadlineMin?: number;
+  }) => Promise<unknown>;
+  list: (ownerSessionId?: string) => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -68,6 +76,7 @@ export function createHttpBgToolService(options: {
         agent: input.agent,
         model: input.model,
         mode: input.mode,
+        requireMarker: input.requireMarker,
         progress: input.progress,
         notify: input.notify,
         deadlineMin: input.deadlineMin,
@@ -84,6 +93,9 @@ export function createHttpBgToolService(options: {
     send: (input) =>
       request(`/bg/${encodeURIComponent(input.taskId)}/send`, { method: "POST", body: JSON.stringify(input) }),
     notify: (input) => request("/bg/notify", { method: "POST", body: JSON.stringify(input) }),
+    attach: (input) => request("/bg/attach", { method: "POST", body: JSON.stringify(input) }),
+    list: (ownerSessionId) =>
+      request(`/bg/list${ownerSessionId ? `?ownerSessionId=${encodeURIComponent(ownerSessionId)}` : ""}`),
     inbox: (sessionId) => request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId }) }),
   };
 }
@@ -116,6 +128,10 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
           },
           deadlineMin: { type: "number", description: "默认 30 分钟" },
           idempotencyKey: { type: "string" },
+          requireMarker: {
+            type: "boolean",
+            description: "默认 true：若 prompt 未提 [pulse:done]，自动在末尾补一句要求；传 false 关闭。",
+          },
         },
       },
       handler: async (input, context: OcCommandContext) => {
@@ -123,6 +139,50 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
         if (!sessionId) return { ok: false, error: "缺少会话上下文，无法派发后台任务" };
         return service.spawn({ ...input, sessionId });
       },
+    },
+    {
+      name: "bg_attach",
+      description:
+        "为一个【已存在】的会话登记回传（watch）：当它空闲时，把它的最终回复作为结果回传给 owner 会话。用于 session.create 等“非 bg_spawn 派生”的执行会话，避免其完成消息丢失。默认 mode=watch（不要求 [pulse:done]，空闲即收敛为 completed）。同一 (child, owner) 组合幂等。",
+      inputSchema: {
+        type: "object",
+        required: ["childSessionId"],
+        properties: {
+          childSessionId: { type: "string", description: "被观察的会话 ID（ses_ 开头）" },
+          ownerSessionId: { type: "string", description: "回传给谁；默认当前会话" },
+          title: { type: "string" },
+          mode: { type: "string", enum: ["watch", "single", "multi"], description: "默认 watch" },
+          deadlineMin: { type: "number", description: "默认 30 分钟" },
+        },
+      },
+      handler: async (input, context: OcCommandContext) => {
+        const childSessionId = String(input.childSessionId ?? "");
+        if (!childSessionId.startsWith("ses_")) return { ok: false, error: "childSessionId 必须是 ses_ 开头" };
+        const owner = typeof input.ownerSessionId === "string" && input.ownerSessionId ? input.ownerSessionId : context.sessionId ?? "";
+        if (!owner) return { ok: false, error: "缺少 ownerSessionId 与会话上下文" };
+        return service.attach({
+          childSessionId,
+          ownerSessionId: owner,
+          title: typeof input.title === "string" ? input.title : undefined,
+          mode: typeof input.mode === "string" ? input.mode : "watch",
+          deadlineMin: typeof input.deadlineMin === "number" ? input.deadlineMin : undefined,
+        });
+      },
+    },
+    {
+      name: "bg_list",
+      description:
+        "只读盘点当前运行/近期的后台任务（id、状态、owner、子会话、标题、更新时间），不含结果内容。用于判断是否有重复派发或孤儿任务；不要用它轮询进度（进度请用 progress 推送）。",
+      inputSchema: {
+        type: "object",
+        properties: { ownerSessionId: { type: "string", description: "默认当前会话" } },
+      },
+      handler: async (input, context: OcCommandContext) =>
+        service.list(
+          typeof input.ownerSessionId === "string" && input.ownerSessionId
+            ? input.ownerSessionId
+            : context.sessionId,
+        ),
     },
     {
       name: "bg_cancel",
@@ -187,7 +247,8 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
         properties: {
           toSessionId: { type: "string", description: "目标会话 ID（ses_ 开头）" },
           message: { type: "string", description: "一行结论 + 证据锚点；上限 400 字" },
-          noReply: { type: "boolean", description: "默认 true（不唤醒对方）；需要对方立刻处理时传 false" },
+          noReply: { type: "boolean", description: "默认 true（不等待对方回复）；需要对方立刻处理时传 false。注意：OC v2.6.7 下即使 true 也可能触发一轮回复。" },
+          taskId: { type: "string", description: "可选：关联的 bg 任务 ID，会写进 [bg-notify] 头便于对账" },
         },
       },
       handler: async (input, context: OcCommandContext) => {
@@ -199,6 +260,7 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
           toSessionId,
           message,
           noReply: input.noReply !== false,
+          taskId: typeof input.taskId === "string" ? input.taskId : undefined,
           fromSessionId: context.sessionId,
         });
       },

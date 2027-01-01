@@ -136,6 +136,28 @@ describe("bg 控制面路由", () => {
       expect(notifyBody.ok).toBe(true);
       expect(notifyBody.delivered).toBe(true);
 
+      const list = await fetch(`${daemon.baseUrl}/bg/list?ownerSessionId=ses_owner`, { headers });
+      expect(list.status).toBe(200);
+      const listBody = (await list.json()) as { tasks: Array<{ id: string }> };
+      expect(listBody.tasks.some((item) => item.id === taskId)).toBe(true);
+
+      const attachBad = await fetch(`${daemon.baseUrl}/bg/attach`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ childSessionId: "bad" }),
+      });
+      expect(attachBad.status).toBe(400);
+
+      const attachOk = await fetch(`${daemon.baseUrl}/bg/attach`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ childSessionId: "ses_exec", ownerSessionId: "ses_owner", title: "exec" }),
+      });
+      expect(attachOk.status).toBe(200);
+      const attachBody = (await attachOk.json()) as { task: { mode: string; status: string } };
+      expect(attachBody.task.mode).toBe("watch");
+      expect(attachBody.task.status).toBe("running");
+
       daemon.store.finishBgTask({
         taskId,
         status: "completed",

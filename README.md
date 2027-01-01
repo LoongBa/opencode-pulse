@@ -73,6 +73,8 @@ bun run pulse daemon status          # {"ok":true,"version":"2.4.1",...}
 | 同一后台任务追加下一批 | `bg_send(taskId, prompt)` | 上下文连续、deadline 重置；不新建会话 |
 | 需要某个已有会话立即回应/继续下一步 | `tools.opencode.session.prompt`（`{sessionID, queue:true}`） | 只用于 HUB ↔ 执行/上游；会触发对方 turn |
 | 执行会话/上游向 HUB 上报 | `bg_notify(HUB, msg, noReply:true)` | 落 `bg_notices` 台账、失败重试；紧急用 `noReply:false` |
+| 为**已存在**会话登记回传（非 bg_spawn 派生） | `bg_attach(childSessionId, ownerSessionId?)` | watch 模式：空闲即把最终回复回传 owner，不要求 `[pulse:done]` |
+| 盘点是否有重复/孤儿任务 | `bg_list()` | 只读：id/状态/owner/标题/更新时间，不含内容 |
 | 怀疑漏收终态 | `bg_inbox()` | 仅补收，禁止轮询 |
 | 取消过期/误派任务 | `bg_cancel(taskId)` | 会 `abortSession`，释放资源 |
 
