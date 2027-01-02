@@ -164,7 +164,8 @@ const ERROR_FALLBACK_RE = /\bfailed\b|\bfailure\b|失败|故障/i;
 
 export function extractErrorExcerpt(text: string, max = 160): string | null {
   let inFence = false;
-  let fallback: string | null = null;
+  let strong: string | null = null;
+  const fallbacks: string[] = [];
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (line.startsWith("```")) {
@@ -173,10 +174,23 @@ export function extractErrorExcerpt(text: string, max = 160): string | null {
     }
     if (inFence) continue;
     if (line === "") continue;
-    if (ERROR_STRONG_RE.test(line)) return truncate(oneLine(line), max);
-    if (fallback === null && ERROR_FALLBACK_RE.test(line)) fallback = truncate(oneLine(line), max);
+    if (ERROR_STRONG_RE.test(line)) {
+      if (strong === null) strong = truncate(oneLine(line), 100);
+      continue;
+    }
+    if (ERROR_FALLBACK_RE.test(line) && fallbacks.length < 2) {
+      const flat = truncate(oneLine(line), 80);
+      if (!fallbacks.includes(flat)) fallbacks.push(flat);
+    }
   }
-  return fallback;
+  if (strong === null) {
+    if (fallbacks.length === 0) return null;
+    return truncate(fallbacks.join(" ; "), max);
+  }
+  if (fallbacks.length === 0 || fallbacks[0] === strong) return strong;
+  const named = fallbacks.find((line) => /[A-Za-z_][A-Za-z0-9_.:/-]{5,}/.test(line));
+  if (!named) return strong;
+  return truncate(`${named} ; ${strong}`, max);
 }
 
 export function renderBgNotice(input: { fromSessionId: string | null; message: string; taskId?: string | null }): string {

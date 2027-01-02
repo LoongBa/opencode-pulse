@@ -83,6 +83,9 @@ describe("A1/A2 注入面瘦身", () => {
     expect(extractErrorExcerpt("开始干活\n正常输出\n错误：权限不足\n")).toBe("错误：权限不足");
     expect(extractErrorExcerpt("开始干活\n步骤执行失败\nError: ENOENT no such file")).toBe("Error: ENOENT no such file");
     expect(extractErrorExcerpt("```\nError: 在代码块里忽略\n```\n正常结束\n")).toBeNull();
+    expect(extractErrorExcerpt("FAILED test_filter_by_status\nError: expect(received).toBe")).toBe(
+      "FAILED test_filter_by_status ; Error: expect(received).toBe",
+    );
   });
 });
 
