@@ -1,20 +1,61 @@
 import {
   BG_PROGRESS_MAX,
+  BG_PAYLOAD_SLICE_MAX,
   BgService,
   bgId,
   ensureDoneMarker,
   hashKey,
   isTerminalBgStatus,
+  listPayloadSections,
   parseDoneMarker,
   parseProgressMarkers,
   renderBgNotice,
   renderBgProgress,
+  renderBgDigest,
   renderBgResult,
+  slicePayloadEdges,
+  slicePayloadSection,
   spawnPlatformNotify,
+  extractDiffBlocks,
 } from "@pulse/core";
 import type { BgReport, BgTask, LogFn, Store } from "@pulse/core";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { OcHttpError, OcV2Client, resolveOcService } from "@pulse/adapter-oc";
 import type { OcEvent, OcService } from "@pulse/adapter-oc";
+
+export type BgProjection = "summary" | "artifacts" | "diffstat" | "head" | "tail" | "section";
+
+export interface BgPayloadGetOptions {
+  offset?: number;
+  limit?: number;
+  section?: string;
+  head?: number;
+  tail?: number;
+}
+
+export interface BgPayloadGetResult {
+  id: string;
+  body: string;
+  truncated: boolean;
+  total: number;
+  section?: string;
+  sections: Array<{ name: string; level: number; size: number }>;
+}
+
+export interface BgResultView {
+  taskId: string;
+  reportId: string;
+  status: string;
+  failureClass: string | null;
+  summary: string;
+  artifacts: string[];
+  payloadId: string | null;
+  sourceMessageId: string | null;
+  deliveryState: string;
+  projection: BgProjection;
+  body: string | null;
+}
 
 export interface BgRuntimeOptions {
   store: Store;
@@ -38,6 +79,10 @@ export interface BgRuntimeOptions {
   disconnectGraceSec?: number;
   toast?: boolean;
   enabled?: boolean;
+  dedupeWindowSec?: number;
+  digestWindowSec?: number;
+  injectBudgetPerHour?: number;
+  artifactsDir?: string;
 }
 
 export interface BgRuntimeHandle {
@@ -58,6 +103,8 @@ export interface BgRuntimeHandle {
     requireMarker?: boolean;
     notify?: "off" | "toast" | "desktop" | "both";
     progress?: "off" | "heartbeat" | "report" | "both";
+    resultMode?: "summary" | "pointer";
+    threadId?: string | null;
     deadlineMin?: number;
     source?: BgTask["source"];
     sourceRef?: string | null;
@@ -69,10 +116,22 @@ export interface BgRuntimeHandle {
     ownerSessionId: string;
     title?: string;
     mode?: "single" | "multi" | "watch";
+    resultMode?: "summary" | "pointer";
+    threadId?: string | null;
     deadlineMin?: number;
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
   payloadList: (taskId: string) => Array<{ id: string; size: number; createdAt: number; messageId: string | null }>;
-  payloadGet: (id: string, offset?: number, limit?: number) => { id: string; body: string; truncated: boolean; total: number } | null;
+  payloadGet: (id: string, options?: BgPayloadGetOptions) => BgPayloadGetResult | null;
+  resultView: (
+    taskId: string,
+    projection?: BgProjection,
+    arg?: string | number,
+  ) => BgResultView | null;
+  payloadExtract: (id: string, kind?: "diff" | "head") => { path: string; bytes: number } | null;
+  thread: (threadId: string) => Array<{
+    task: BgTask;
+    report: BgReport | null;
+  }>;
   list: (ownerSessionId?: string) => Array<{
     id: string;
     status: string;
@@ -86,8 +145,9 @@ export interface BgRuntimeHandle {
     toSessionId: string;
     message: string;
     noReply?: boolean;
+    wake?: "queue" | "none";
     taskId?: string;
-  }) => Promise<{ id: string; delivered: boolean }>;
+  }) => Promise<{ id: string; delivered: boolean; duplicated: boolean }>;
   inbox: (sessionId: string) => BgReport[];
   readBy: (reportId: string, sessionId: string) => boolean;
 }
@@ -119,6 +179,9 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
   const progressMax = options.progressMax ?? Number(process.env.PULSE_BG_PROGRESS_MAX ?? String(BG_PROGRESS_MAX));
   const notifyDesktop = options.notifyDesktop ?? ((title: string, message: string) => spawnPlatformNotify(title, message));
   const circuitPer5Min = options.circuitPer5Min ?? 20;
+  const dedupeWindowSec = options.dedupeWindowSec ?? Number(process.env.PULSE_BG_DEDUPE_SEC ?? "600");
+  const digestWindowSec = options.digestWindowSec ?? Number(process.env.PULSE_BG_DIGEST_SEC ?? "0");
+  const injectBudgetPerHour = options.injectBudgetPerHour ?? Number(process.env.PULSE_BG_INJECT_BUDGET ?? "20000");
   const disconnectGraceSec = options.disconnectGraceSec ?? 60;
   const toastEnabled = options.toast ?? process.env.PULSE_BG_TOAST !== "0";
   let lastToastState: string | null = null;
@@ -616,8 +679,60 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         unreadByOwner.set(owner, base);
         return base;
       };
-      for (const report of reports) {
-        const owner = report.parentSessionId;
+      if (digestWindowSec > 0) {
+        const groups = new Map<string, BgReport[]>();
+        for (const report of reports) {
+          const list = groups.get(report.parentSessionId) ?? [];
+          list.push(report);
+          groups.set(report.parentSessionId, list);
+        }
+        for (const [owner, list] of groups) {
+          const ready = list.filter((item) => at - item.createdAt >= digestWindowSec * 1000);
+          if (ready.length < 2) continue;
+          const ownerSession = await client.getSession(owner).catch((error: Error) => {
+            log("debug", "bg.digest_probe_error", { owner, error: error.message });
+            return undefined;
+          });
+          if (ownerSession === undefined) continue;
+          if (ownerSession === null) {
+            for (const item of ready) bg.deadLetter(item.id, "owner-lost");
+            continue;
+          }
+          const claimed = ready.filter((item) => store.claimBgReport(item.id, at));
+          if (claimed.length === 0) continue;
+          try {
+            const sent = await client.prompt(owner, {
+              text: renderBgDigest(claimed),
+              noReply: false,
+              delivery: "queue",
+            });
+            for (const item of claimed) {
+              store.updateBgReport(item.id, {
+                deliveryState: "accepted",
+                acceptRef: sent.messageId,
+                acceptedAt: at,
+                acceptAttempts: item.acceptAttempts + 1,
+                nextAttemptAt: null,
+                lastError: null,
+              });
+              store.appendBgJournal({
+                taskId: item.taskId,
+                checkpoint: "accepted",
+                at,
+                actor: "daemon",
+                evidence: `digest:${claimed.length}`,
+              });
+            }
+            log("info", "bg.digest_delivered", { owner, count: claimed.length });
+          } catch (error) {
+            for (const item of claimed) {
+              store.updateBgReport(item.id, { deliveryState: "pending", nextAttemptAt: at + 5_000 }, { force: true });
+            }
+            log("warn", "bg.digest_failed", { owner, error: (error as Error).message });
+          }
+        }
+      }
+      for (const report of reports) {        const owner = report.parentSessionId;
         if (store.countBgReportsSince(owner, at - 5 * 60_000) > circuitPer5Min) {
           bg.deadLetter(report.id, "circuit-open");
           continue;
@@ -657,11 +772,19 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
           continue;
         }
         try {
+          const task = store.getBgTask(report.taskId);
+          const bucket = Math.floor(at / 3_600_000);
+          const budgetKey = `bg_inject:${owner}:${bucket}`;
+          const usedChars = Number(store.kvGet(budgetKey) ?? "0") || 0;
+          const mode =
+            task?.resultMode === "pointer" || usedChars >= injectBudgetPerHour ? ("pointer" as const) : ("summary" as const);
+          const text = renderBgResult(report, mode);
           const result = await client.prompt(owner, {
-            text: renderBgResult(report),
+            text,
             noReply: false,
             delivery: "queue",
           });
+          store.kvSet(budgetKey, String(usedChars + text.length), at);
           store.updateBgReport(report.id, {
             deliveryState: "accepted",
             acceptRef: result.messageId,
@@ -774,17 +897,98 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       return { task: (store.getBgTask(result.task.id) ?? result.task) as BgTask, duplicated: result.duplicated };
     },
     payloadList: (taskId: string) => store.listBgPayloads(taskId),
-    payloadGet: (id: string, offset = 0, limit = 4000) => {
+    payloadGet: (id: string, options: BgPayloadGetOptions = {}) => {
       const payload = store.getBgPayload(id);
       if (!payload) return null;
-      const start = Math.max(0, offset);
-      const end = Math.max(start, start + Math.max(1, limit));
+      const sections = listPayloadSections(payload.body).map((item) => ({
+        name: item.name,
+        level: item.level,
+        size: item.end - item.start,
+      }));
+      const limit = Math.max(1, options.limit ?? BG_PAYLOAD_SLICE_MAX);
+      if (options.section) {
+        const hit = slicePayloadSection(payload.body, options.section, limit);
+        if (!hit) return { id: payload.id, body: "", truncated: false, total: 0, section: options.section, sections };
+        return {
+          id: payload.id,
+          body: hit.body,
+          truncated: hit.total > hit.body.length,
+          total: hit.total,
+          section: hit.section,
+          sections,
+        };
+      }
+      if (options.head || options.tail) {
+        const mode = options.head ? "head" : "tail";
+        const edge = slicePayloadEdges(payload.body, mode, options.head ?? options.tail ?? 40, limit);
+        return { id: payload.id, body: edge.body, truncated: edge.truncated, total: edge.total, sections };
+      }
+      const start = Math.max(0, options.offset ?? 0);
+      const end = Math.max(start, start + limit);
       return {
         id: payload.id,
         body: payload.body.slice(start, end),
         truncated: payload.body.length > end,
         total: payload.body.length,
+        sections,
       };
+    },
+    payloadExtract: (id: string, kind: "diff" | "head" = "diff") => {
+      const payload = store.getBgPayload(id);
+      if (!payload) return null;
+      const text = kind === "diff" ? extractDiffBlocks(payload.body) : slicePayloadEdges(payload.body, "head", 200).body;
+      if (text.trim() === "") return null;
+      const dir = join(options.artifactsDir ?? join(process.cwd(), "artifacts"), "bg");
+      const file = join(dir, `${payload.id}.${kind === "diff" ? "diff" : "md"}`);
+      try {
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(file, text, "utf8");
+      } catch (error) {
+        log("warn", "bg.payload_extract_failed", { id, error: (error as Error).message });
+        return null;
+      }
+      log("info", "bg.payload_extracted", { id, path: file, bytes: text.length });
+      return { path: file, bytes: text.length };
+    },
+    thread: (threadId: string) => {
+      if (!threadId) return [];
+      return store
+        .listBgTasks({ threadId })
+        .map((task) => ({ task, report: store.getBgReportByTask(task.id) }));
+    },
+    resultView: (taskId: string, projection: BgProjection = "summary", arg?: string | number): BgResultView | null => {
+      const report = store.getBgReportByTask(taskId);
+      if (!report) return null;
+      const base: Omit<BgResultView, "body"> = {
+        taskId: report.taskId,
+        reportId: report.id,
+        status: report.status,
+        failureClass: report.failureClass,
+        summary: report.summary,
+        artifacts: report.artifacts,
+        payloadId: report.payloadId,
+        sourceMessageId: report.sourceMessageId,
+        deliveryState: report.deliveryState,
+        projection,
+      };
+      if (projection === "artifacts") return { ...base, body: null };
+      const payload = report.payloadId ? store.getBgPayload(report.payloadId) : null;
+      if (!payload) return { ...base, body: null };
+      if (projection === "diffstat") {
+        const lines = payload.body
+          .split(/\r?\n/)
+          .filter((line) => /^\s*\S+\s+\|\s+\d+/.test(line) || /\bfiles?\s+changed\b/.test(line));
+        return { ...base, body: lines.length > 0 ? lines.slice(0, 60).join("\n") : null };
+      }
+      if (projection === "head" || projection === "tail") {
+        const n = typeof arg === "number" ? arg : 40;
+        return { ...base, body: slicePayloadEdges(payload.body, projection, n).body };
+      }
+      if (projection === "section") {
+        const hit = slicePayloadSection(payload.body, typeof arg === "string" ? arg : "");
+        return { ...base, body: hit ? hit.body : null };
+      }
+      return { ...base, body: slicePayloadEdges(payload.body, "head", 20).body };
     },
     list: (ownerSessionId?: string) =>
       store.listBgTasks(ownerSessionId ? { ownerSessionId } : {}).map((task) => ({
@@ -796,7 +1000,15 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         updatedAt: task.finishedAt ?? task.lastEventAt ?? task.createdAt,
       })),    notify: async (input) => {
       const at = now();
+      if (dedupeWindowSec > 0) {
+        const dup = store.findRecentBgNotice(input.toSessionId, input.message.slice(0, 400), at - dedupeWindowSec * 1000);
+        if (dup) {
+          log("debug", "bg.notice_duplicated", { id: dup, to: input.toSessionId });
+          return { id: dup, delivered: true, duplicated: true };
+        }
+      }
       const id = bgId("bgn");
+      const wake = input.wake === "none" ? "none" : "queue";
       store.insertBgNotice({
         id,
         fromSessionId: input.fromSessionId,
@@ -804,7 +1016,13 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         message: input.message.slice(0, 400),
         noReply: input.noReply !== false,
         createdAt: at,
+        wake,
       });
+      if (wake === "none") {
+        store.markBgNoticeDelivered(id, at);
+        log("info", "bg.notice_inbox_only", { id, to: input.toSessionId });
+        return { id, delivered: true, duplicated: false };
+      }
       const delivered = await deliverNotice({
         id,
         fromSessionId: input.fromSessionId,
@@ -813,7 +1031,7 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         noReply: input.noReply !== false,
         attempts: 0,
       });
-      return { id, delivered };
+      return { id, delivered, duplicated: false };
     },
     send: async (input: { taskId: string; prompt: string; deadlineMin?: number; idempotencyKey?: string }) => {
       const task = bg.canSend(input.taskId);

@@ -21,7 +21,14 @@ export interface BgToolService {
   list: (ownerSessionId?: string) => Promise<unknown>;
   health: () => Promise<unknown>;
   payloadList: (taskId: string) => Promise<unknown>;
-  payloadGet: (id: string, offset?: number, limit?: number) => Promise<unknown>;
+  payloadGet: (
+    id: string,
+    options?: { offset?: number; limit?: number; section?: string; head?: number; tail?: number },
+  ) => Promise<unknown>;
+  resultView: (taskId: string, projection?: string, arg?: string | number) => Promise<unknown>;
+  thread: (threadId: string) => Promise<unknown>;
+  payloadExtract: (id: string, kind?: string) => Promise<unknown>;
+  notices: (sessionId: string) => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -158,14 +165,31 @@ export function createHttpBgToolService(options: {
       request(`/bg/${encodeURIComponent(input.taskId)}/send`, { method: "POST", body: JSON.stringify(input) }),
     notify: (input) => request("/bg/notify", { method: "POST", body: JSON.stringify(input) }),
     attach: (input) => request("/bg/attach", { method: "POST", body: JSON.stringify(input) }),
+    thread: (threadId) => request(`/bg/thread/${encodeURIComponent(threadId)}`),
+    payloadExtract: (id, kind) =>
+      request(`/bg/payload/${encodeURIComponent(id)}/extract?kind=${encodeURIComponent(kind ?? "diff")}`, {
+        method: "POST",
+      }),
+    notices: (sessionId) => request(`/bg/notices?sessionId=${encodeURIComponent(sessionId)}`),
     list: (ownerSessionId) =>
       request(`/bg/list${ownerSessionId ? `?ownerSessionId=${encodeURIComponent(ownerSessionId)}` : ""}`),
     health: () => request(`/bg/health`),
     payloadList: (taskId) => request(`/bg/payloads?taskId=${encodeURIComponent(taskId)}`),
-    payloadGet: (id, offset, limit) =>
-      request(
-        `/bg/payload/${encodeURIComponent(id)}?offset=${offset ?? 0}&limit=${limit ?? 4000}`,
-      ),
+    payloadGet: (id, options = {}) => {
+      const query = new URLSearchParams();
+      if (options.offset !== undefined) query.set("offset", String(options.offset));
+      if (options.limit !== undefined) query.set("limit", String(options.limit));
+      if (options.section !== undefined) query.set("section", options.section);
+      if (options.head !== undefined) query.set("head", String(options.head));
+      if (options.tail !== undefined) query.set("tail", String(options.tail));
+      const suffix = query.toString() ? `?${query.toString()}` : "";
+      return request(`/bg/payload/${encodeURIComponent(id)}${suffix}`);
+    },
+    resultView: (taskId, projection = "summary", arg) => {
+      const query = new URLSearchParams({ projection });
+      if (arg !== undefined) query.set("arg", String(arg));
+      return request(`/bg/result/${encodeURIComponent(taskId)}?${query.toString()}`);
+    },
     inbox: (sessionId) => request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId }) }),
   };
 }
@@ -196,6 +220,11 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
             enum: ["off", "toast", "desktop", "both"],
             description: "终态提示：toast=OC 内提示（仅窗口可见时能看到）；desktop=系统通知气泡（切到别的窗口也能看到）；both=两者；默认 toast。",
           },
+          resultMode: {
+            type: "string",
+            description: "summary（默认，注入摘要）/ pointer（只注入 taskId+payloadId，省 token）",
+          },
+          threadId: { type: "string", description: "任务链 ID；同链任务用 bg_thread 一次拉全链" },
           deadlineMin: { type: "number", description: "默认 30 分钟" },
           idempotencyKey: { type: "string" },
           requireMarker: {
@@ -222,6 +251,11 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
           ownerSessionId: { type: "string", description: "回传给谁；默认当前会话" },
           title: { type: "string" },
           mode: { type: "string", enum: ["watch", "single", "multi"], description: "默认 watch" },
+          resultMode: {
+            type: "string",
+            description: "summary（默认，注入摘要）/ pointer（只注入 taskId+payloadId，省 token）",
+          },
+          threadId: { type: "string", description: "任务链 ID；同链任务用 bg_thread 一次拉全链" },
           deadlineMin: { type: "number", description: "默认 30 分钟" },
         },
       },
@@ -264,28 +298,82 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
     {
       name: "bg_payload_get",
       description:
-        "按 ID 读取后台任务/通知的完整内容（分页）。[bg-result] 里的 payload=<id> 就是它。用于替代“把全文落文件再回传路径”。",
+        "按 ID 读取后台任务/通知的完整内容。[bg-result] 里的 payload=<id> 就是它。取切片：section=<markdown 标题>（只回该小节）、head=<行数> / tail=<行数>（只回头/尾若干行）、offset+limit（分页）；不传则从 offset 0 起取 4000 字。返回里 sections 列出可选小节名。",
       inputSchema: {
         type: "object",
         required: ["payloadId"],
         properties: {
           payloadId: { type: "string" },
+          section: { type: "string", description: "小节标题（模糊匹配，忽略大小写）" },
+          head: { type: "number", description: "只取前 N 行" },
+          tail: { type: "number", description: "只取后 N 行" },
           offset: { type: "number", description: "默认 0" },
           limit: { type: "number", description: "默认 4000 字" },
         },
       },
       handler: async (input) =>
-        service.payloadGet(
-          String(input.payloadId ?? ""),
-          typeof input.offset === "number" ? input.offset : undefined,
-          typeof input.limit === "number" ? input.limit : undefined,
-        ),
+        service.payloadGet(String(input.payloadId ?? ""), {
+          offset: typeof input.offset === "number" ? input.offset : undefined,
+          limit: typeof input.limit === "number" ? input.limit : undefined,
+          section: typeof input.section === "string" && input.section !== "" ? input.section : undefined,
+          head: typeof input.head === "number" ? input.head : undefined,
+          tail: typeof input.tail === "number" ? input.tail : undefined,
+        }),
+    },
+    {
+      name: "bg_result_view",
+      description:
+        "按任务 ID 取终态结果的一面，不必读全文。projection：summary（状态+摘要+payload 前 20 行，默认）、artifacts（只回产物清单）、diffstat（只回改动统计行）、head / tail（arg=行数，默认 40）、section（arg=小节标题）。",
+      inputSchema: {
+        type: "object",
+        required: ["taskId"],
+        properties: {
+          taskId: { type: "string" },
+          projection: {
+            type: "string",
+            description: "summary|artifacts|diffstat|head|tail|section",
+          },
+          arg: { type: "string", description: "head/tail 传行数，section 传小节标题" },
+        },
+      },
+      handler: async (input) => {
+        const projection = typeof input.projection === "string" && input.projection !== "" ? input.projection : "summary";
+        const arg = typeof input.arg === "string" && input.arg !== "" ? input.arg : undefined;
+        return service.resultView(String(input.taskId ?? ""), projection, arg);
+      },
     },
     {
       name: "bg_payload_list",
       description: "列出某个任务的 payload（id/大小/时间/来源消息 ID），用于确认有哪些全文可取。",
       inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" } } },
       handler: async (input) => service.payloadList(String(input.taskId ?? "")),
+    },
+    {
+      name: "bg_thread",
+      description: "按 threadId 拉取同一条任务链的全部任务与终态报告（一次调用替代逐条读取）。",
+      inputSchema: { type: "object", required: ["threadId"], properties: { threadId: { type: "string" } } },
+      handler: async (input) => service.thread(String(input.threadId ?? "")),
+    },
+    {
+      name: "bg_payload_extract",
+      description:
+        "服务端动作：把 payload 里的 diff/patch 块（或前 200 行）写到本地文件，只回路径与字节数，内容不进上下文。",
+      inputSchema: {
+        type: "object",
+        required: ["payloadId"],
+        properties: {
+          payloadId: { type: "string" },
+          kind: { type: "string", description: "diff（默认）/ head" },
+        },
+      },
+      handler: async (input) =>
+        service.payloadExtract(String(input.payloadId ?? ""), String(input.kind ?? "diff")),
+    },
+    {
+      name: "bg_notices",
+      description: "读取某个会话的 bg_notify 台账（含 wake:none 只入 inbox 的通知），不需要对方被唤醒。",
+      inputSchema: { type: "object", required: ["sessionId"], properties: { sessionId: { type: "string" } } },
+      handler: async (input) => service.notices(String(input.sessionId ?? "")),
     },
     {
       name: "bg_cancel",

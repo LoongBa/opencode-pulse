@@ -308,6 +308,13 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_app_mail_unread ON app_mail(to_app, read_at, created_at);
   `,
+  `
+  ALTER TABLE bg_tasks ADD COLUMN thread_id TEXT;
+  ALTER TABLE bg_tasks ADD COLUMN result_mode TEXT NOT NULL DEFAULT 'summary';
+  ALTER TABLE bg_notices ADD COLUMN wake TEXT NOT NULL DEFAULT 'queue';
+  CREATE INDEX IF NOT EXISTS idx_bg_tasks_thread ON bg_tasks(thread_id);
+  CREATE INDEX IF NOT EXISTS idx_bg_notices_target ON bg_notices(to_session_id, created_at);
+  `,
 ];
 
 interface JobRow {
@@ -392,6 +399,8 @@ interface BgTaskRow {
   progress_at: number | null;
   progress_index: number;
   last_send_hash: string | null;
+  thread_id: string | null;
+  result_mode: string;
 }
 
 interface BgReportRow {
@@ -448,6 +457,8 @@ function toBgTask(row: BgTaskRow): BgTask {
     progressAt: row.progress_at,
     progressIndex: row.progress_index,
     lastSendHash: row.last_send_hash,
+    threadId: row.thread_id ?? null,
+    resultMode: row.result_mode === "pointer" ? "pointer" : "summary",
   };
 }
 
@@ -1621,8 +1632,8 @@ export class Store {
         `INSERT INTO bg_tasks (
           id, idempotency_key, owner_session_id, child_session_id, prompt, cwd, agent, model,
           source, source_ref, mode, progress_mode, notify_mode, status, failure_class, deadline_at, created_at,
-          started_at, finished_at, last_event_at, last_message_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          started_at, finished_at, last_event_at, last_message_id, thread_id, result_mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(idempotency_key) DO NOTHING`,
       )
       .run(
@@ -1647,6 +1658,8 @@ export class Store {
         task.finishedAt,
         task.lastEventAt,
         task.lastMessageId,
+        task.threadId,
+        task.resultMode,
       );
     if (Number(result.changes ?? 0) === 0) {
       const existing = this.findBgTaskByIdempotencyKey(task.idempotencyKey);
@@ -1665,12 +1678,16 @@ export class Store {
     return row ? toBgTask(row) : null;
   }
 
-  listBgTasks(filter: { ownerSessionId?: string; statuses?: BgTaskStatus[] } = {}): BgTask[] {
+  listBgTasks(filter: { ownerSessionId?: string; statuses?: BgTaskStatus[]; threadId?: string } = {}): BgTask[] {
     const clauses: string[] = [];
     const params: Array<string> = [];
     if (filter.ownerSessionId) {
       clauses.push("owner_session_id = ?");
       params.push(filter.ownerSessionId);
+    }
+    if (filter.threadId) {
+      clauses.push("thread_id = ?");
+      params.push(filter.threadId);
     }
     if (filter.statuses && filter.statuses.length > 0) {
       clauses.push(`status IN (${filter.statuses.map(() => "?").join(",")})`);
@@ -1698,11 +1715,12 @@ export class Store {
     message: string;
     noReply: boolean;
     createdAt: number;
+    wake?: "queue" | "none";
   }): void {
     this.db
       .query(
-        `INSERT INTO bg_notices (id, from_session_id, to_session_id, message, no_reply, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO bg_notices (id, from_session_id, to_session_id, message, no_reply, created_at, wake)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         notice.id,
@@ -1711,7 +1729,26 @@ export class Store {
         notice.message,
         notice.noReply ? 1 : 0,
         notice.createdAt,
+        notice.wake ?? "queue",
       );
+  }
+
+  findRecentBgNotice(toSessionId: string, message: string, since: number): string | null {
+    const row = this.db
+      .query(
+        `SELECT id FROM bg_notices
+          WHERE to_session_id = ? AND message = ? AND created_at >= ?
+          ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(toSessionId, message, since) as { id: string } | null;
+    return row?.id ?? null;
+  }
+
+  countBgNotices(toSessionId: string, since = 0): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS n FROM bg_notices WHERE to_session_id = ? AND created_at >= ?")
+      .get(toSessionId, since) as { n: number } | null;
+    return Number(row?.n ?? 0);
   }
 
   listPendingBgNotices(limit = 20): Array<{
@@ -1844,7 +1881,7 @@ export class Store {
     return this.db
       .query(
         `SELECT id, length(body) AS size, created_at AS createdAt, message_id AS messageId
-           FROM bg_payloads WHERE task_id = ? ORDER BY created_at DESC LIMIT ?`,
+           FROM bg_payloads WHERE task_id = ? ORDER BY rowid DESC LIMIT ?`,
       )
       .all(taskId, limit) as Array<{ id: string; size: number; createdAt: number; messageId: string | null }>;
   }
@@ -1852,6 +1889,41 @@ export class Store {
   pruneBgPayloads(now: number): number {
     const result = this.db.query("DELETE FROM bg_payloads WHERE expires_at IS NOT NULL AND expires_at < ?").run(now);
     return Number(result.changes ?? 0);
+  }
+
+  pruneBgPayloadsForTask(taskId: string, keep: number): number {
+    const result = this.db
+      .query(
+        `DELETE FROM bg_payloads WHERE id IN (
+           SELECT id FROM bg_payloads WHERE task_id = ? ORDER BY rowid DESC LIMIT -1 OFFSET ?
+         )`,
+      )
+      .run(taskId, Math.max(1, keep));
+    return Number(result.changes ?? 0);
+  }
+
+  bgPayloadTotalBytes(): number {
+    const row = this.db.query("SELECT COALESCE(SUM(length(body)), 0) AS n FROM bg_payloads").get() as { n: number } | null;
+    return Number(row?.n ?? 0);
+  }
+
+  enforceBgPayloadByteCap(maxBytes: number): number {
+    const rows = this.db
+      .query("SELECT id, length(body) AS size FROM bg_payloads ORDER BY rowid ASC")
+      .all() as Array<{ id: string; size: number }>;
+    let total = rows.reduce((sum, row) => sum + Number(row.size ?? 0), 0);
+    if (total <= maxBytes) return 0;
+    const doomed: string[] = [];
+    for (const row of rows) {
+      if (total <= maxBytes) break;
+      doomed.push(row.id);
+      total -= Number(row.size ?? 0);
+    }
+    if (doomed.length === 0) return 0;
+    const stmt = this.db.query("DELETE FROM bg_payloads WHERE id = ?");
+    let removed = 0;
+    for (const id of doomed) removed += Number(stmt.run(id).changes ?? 0);
+    return removed;
   }
 
   insertAppMail(mail: AppMail): void {

@@ -94,13 +94,20 @@ export interface DaemonHandle {
     }) => Promise<{ task: unknown; duplicated: boolean }>;
     list: (ownerSessionId?: string) => Array<unknown>;
     payloadList: (taskId: string) => Array<unknown>;
-    payloadGet: (id: string, offset?: number, limit?: number) => unknown;
+    payloadGet: (
+      id: string,
+      options?: { offset?: number; limit?: number; section?: string; head?: number; tail?: number },
+    ) => unknown;
+    resultView: (taskId: string, projection?: string, arg?: string | number) => unknown;
     notify: (input: {
       fromSessionId: string | null;
       toSessionId: string;
       message: string;
       noReply?: boolean;
+      wake?: "queue" | "none";
     }) => Promise<unknown>;
+    thread: (threadId: string) => Array<{ task: unknown; report: unknown }>;
+    payloadExtract: (id: string, kind?: "diff" | "head") => { path: string; bytes: number } | null;
   };
   mail: {
     send: (input: { to: string; body: string; from?: string | null }) =>
@@ -782,6 +789,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
             agent,
             model,
             mode: body.mode === "multi" ? "multi" : "single",
+            resultMode: body.resultMode === "pointer" ? "pointer" : "summary",
+            threadId: typeof body.threadId === "string" ? body.threadId : null,
             notify:
               body.notify === "off" || body.notify === "desktop" || body.notify === "both" ? body.notify : "toast",
             progress:
@@ -797,6 +806,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         } catch (error) {
           return json({ ok: false, error: (error as Error).message }, 503);
         }
+      }
+      const bgExtractMatch = /^\/bg\/payload\/([^/]+)\/extract$/.exec(pathname);
+      if (bgExtractMatch && req.method === "POST") {
+        const id = decodeURIComponent(bgExtractMatch[1] ?? "");
+        const kind = url.searchParams.get("kind") === "head" ? "head" : "diff";
+        const result = bgRuntime.payloadExtract(id, kind);
+        if (!result) return json({ ok: false, error: "无可提取内容或写入失败" }, 404);
+        return json({ ok: true, kind, ...result });
+      }
+      const bgThreadMatch = /^\/bg\/thread\/([^/]+)$/.exec(pathname);
+      if (bgThreadMatch && req.method === "GET") {
+        const threadId = decodeURIComponent(bgThreadMatch[1] ?? "");
+        return json({ ok: true, threadId, entries: bgRuntime.thread(threadId) });
+      }
+      if (pathname === "/bg/notices" && req.method === "GET") {
+        const sessionId = url.searchParams.get("sessionId") ?? "";
+        if (!sessionId) return json({ ok: false, error: "sessionId 必填" }, 400);
+        const limit = Number(url.searchParams.get("limit") ?? "20");
+        return json({
+          ok: true,
+          notices: store.listBgNotices(sessionId, Number.isFinite(limit) ? limit : 20),
+        });
       }
       if (pathname === "/mail/send" && req.method === "POST") {
         const body = (await req.json().catch(() => null)) as { to?: string; text?: string; from?: string } | null;
@@ -823,11 +854,35 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       const bgPayloadMatch = /^\/bg\/payload\/([^/]+)$/.exec(pathname);
       if (bgPayloadMatch && req.method === "GET") {
         const id = decodeURIComponent(bgPayloadMatch[1] ?? "");
-        const offset = Number(url.searchParams.get("offset") ?? "0");
-        const limit = Number(url.searchParams.get("limit") ?? "4000");
-        const payload = bgRuntime.payloadGet(id, Number.isFinite(offset) ? offset : 0, Number.isFinite(limit) ? limit : 4000);
+        const num = (key: string): number | undefined => {
+          const raw = url.searchParams.get(key);
+          if (raw === null) return undefined;
+          const value = Number(raw);
+          return Number.isFinite(value) ? value : undefined;
+        };
+        const payload = bgRuntime.payloadGet(id, {
+          offset: num("offset"),
+          limit: num("limit"),
+          section: url.searchParams.get("section") ?? undefined,
+          head: num("head"),
+          tail: num("tail"),
+        });
         if (!payload) return json({ ok: false, error: "payload not found" }, 404);
-        return json({ ok: true, ...(payload as Record<string, unknown>) });
+        return json({ ok: true, ...(payload as unknown as Record<string, unknown>) });
+      }
+      const bgResultMatch = /^\/bg\/result\/([^/]+)$/.exec(pathname);
+      if (bgResultMatch && req.method === "GET") {
+        const taskId = decodeURIComponent(bgResultMatch[1] ?? "");
+        const rawProjection = url.searchParams.get("projection") ?? "summary";
+        const allowed = ["summary", "artifacts", "diffstat", "head", "tail", "section"];
+        if (!allowed.includes(rawProjection)) {
+          return json({ ok: false, error: `projection 仅支持 ${allowed.join("|")}` }, 400);
+        }
+        const argRaw = url.searchParams.get("arg");
+        const arg = argRaw === null ? undefined : Number.isFinite(Number(argRaw)) ? Number(argRaw) : argRaw;
+        const view = bgRuntime.resultView(taskId, rawProjection as "summary", arg);
+        if (!view) return json({ ok: false, error: "任务没有终态报告" }, 404);
+        return json({ ok: true, ...(view as unknown as Record<string, unknown>) });
       }
       if (pathname === "/bg/payloads" && req.method === "GET") {
         const taskId = url.searchParams.get("taskId") ?? "";
@@ -844,6 +899,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           pendingReports: store.listBgReports({ deliveryStates: ["pending", "deferred", "delivering"] }).length,
           deadReports: store.listBgReports({ deliveryStates: ["dead"] }).length,
           pendingNotices: store.listPendingBgNotices().length,
+          injectBudgetUsed: (() => {
+            const bucket = Math.floor(now() / 3_600_000);
+            const row = store.kvGet(`bg_inject:${url.searchParams.get("ownerSessionId") ?? ""}:${bucket}`);
+            return Number(row ?? "0") || 0;
+          })(),
+          injectBudgetPerHour: Number(process.env.PULSE_BG_INJECT_BUDGET ?? "20000"),
+          mailUnread: appMail.counts(),
+          digestWindowSec: Number(process.env.PULSE_BG_DIGEST_SEC ?? "0"),
         });
       }
       if (pathname === "/bg/list" && req.method === "GET") {
@@ -852,7 +915,15 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       }
       if (pathname === "/bg/attach" && req.method === "POST") {
         const body = (await req.json().catch(() => null)) as
-          | { childSessionId?: string; ownerSessionId?: string; title?: string; mode?: string; deadlineMin?: number }
+          | {
+              childSessionId?: string;
+              ownerSessionId?: string;
+              title?: string;
+              mode?: string;
+              resultMode?: string;
+              threadId?: string;
+              deadlineMin?: number;
+            }
           | null;
         const childSessionId = typeof body?.childSessionId === "string" ? body.childSessionId : "";
         const ownerSessionId = typeof body?.ownerSessionId === "string" ? body.ownerSessionId : "";
@@ -865,6 +936,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
             ownerSessionId,
             title: typeof body?.title === "string" ? body.title : undefined,
             mode: body?.mode === "multi" || body?.mode === "single" ? body.mode : "watch",
+            resultMode: body?.resultMode === "pointer" ? "pointer" : "summary",
+            threadId: typeof body?.threadId === "string" ? body.threadId : null,
             deadlineMin: typeof body?.deadlineMin === "number" ? body.deadlineMin : undefined,
           });
           return json({ ok: true, task: attached.task, duplicated: attached.duplicated });
@@ -873,7 +946,14 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         }
       }      if (pathname === "/bg/notify" && req.method === "POST") {
         const body = (await req.json().catch(() => null)) as
-          | { toSessionId?: string; message?: string; noReply?: boolean; fromSessionId?: string; taskId?: string }
+          | {
+              toSessionId?: string;
+              message?: string;
+              noReply?: boolean;
+              wake?: string;
+              fromSessionId?: string;
+              taskId?: string;
+            }
           | null;
         const toSessionId = typeof body?.toSessionId === "string" ? body.toSessionId : "";
         const message = typeof body?.message === "string" ? body.message : "";
@@ -885,6 +965,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           toSessionId,
           message,
           noReply: body?.noReply !== false,
+          wake: body?.wake === "none" ? "none" : "queue",
           taskId: typeof body?.taskId === "string" ? body.taskId : undefined,
         });
         return json({ ok: true, ...result });
@@ -991,13 +1072,21 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
       }) => bgRuntime.attach(input),
       list: (ownerSessionId?: string) => bgRuntime.list(ownerSessionId),
       payloadList: (taskId: string) => bgRuntime.payloadList(taskId),
-      payloadGet: (id: string, offset?: number, limit?: number) => bgRuntime.payloadGet(id, offset, limit),
+      payloadGet: (
+        id: string,
+        options?: { offset?: number; limit?: number; section?: string; head?: number; tail?: number },
+      ) => bgRuntime.payloadGet(id, options),
+      resultView: (taskId: string, projection?: string, arg?: string | number) =>
+        bgRuntime.resultView(taskId, (projection ?? "summary") as "summary", arg),
       notify: (input: {
         fromSessionId: string | null;
         toSessionId: string;
         message: string;
         noReply?: boolean;
+        wake?: "queue" | "none";
       }) => bgRuntime.notify(input),
+      thread: (threadId: string) => bgRuntime.thread(threadId),
+      payloadExtract: (id: string, kind?: "diff" | "head") => bgRuntime.payloadExtract(id, kind),
     },
     mail: {
       send: (input) => appMail.send(input),

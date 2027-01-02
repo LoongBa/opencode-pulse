@@ -364,6 +364,10 @@ export type BgNotifyMode = "off" | "toast" | "desktop" | "both";
 
 export type BgSource = "tool" | "schedule" | "loop" | "cli" | "manual";
 
+export type BgResultMode = "summary" | "pointer";
+
+export type BgWake = "queue" | "none";
+
 export type BgDeliveryState =
   | "pending"
   | "deferred"
@@ -390,7 +394,8 @@ export type BgCheckpoint =
   | "dead"
   | "progress"
   | "send"
-  | "drift";
+  | "drift"
+  | "payload";
 
 export type MailTargetKind = "app" | "session";
 
@@ -433,6 +438,8 @@ export interface BgTask {
   progressAt: number | null;
   progressIndex: number;
   lastSendHash: string | null;
+  threadId: string | null;
+  resultMode: BgResultMode;
 }
 
 export interface BgReport {

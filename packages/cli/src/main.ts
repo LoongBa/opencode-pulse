@@ -170,6 +170,9 @@ function usage(): void {
       "  bg inbox --session <ses_id>                  补收未读终态结果（并标记已读）",
       "  bg receipts <task-id>                        任务 + 回传 + 台账",
       "  bg cancel <task-id>",
+      "  bg thread <thread-id>                        一条任务链的全部任务与终态",
+      "  bg notices --session <ses_id>                通知台账（含 wake:none 的 inbox-only）",
+      "  bg extract <payload-id> [--kind diff|head]   把 diff 落文件，只回路径",
       "  mail send --to <app|oc:ses_id> [--from app] --text \"...\"   跨应用投递一条消息",
       "  mail pull [--app deveco] [--limit 20] [--peek 1]            拉取并标记已读（--peek 不标记）",
       "  mail counts                          各应用未读数",
@@ -865,6 +868,8 @@ async function cmdBg(rest: string[]): Promise<number> {
       if (typeof flags.model === "string") body.model = flags.model;
       if (typeof flags.source === "string") body.source = flags.source;
       if (typeof flags.ref === "string") body.sourceRef = flags.ref;
+      if (typeof flags["result-mode"] === "string") body.resultMode = flags["result-mode"];
+      if (typeof flags.thread === "string") body.threadId = flags.thread;
       const result = await request("/bg/spawn", { method: "POST", body: JSON.stringify(body) });
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return 0;
@@ -925,7 +930,60 @@ async function cmdBg(rest: string[]): Promise<number> {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       return 0;
     }
-    process.stderr.write("用法：pulse bg spawn|list|inbox|receipts|cancel\n");
+    if (sub === "thread") {
+      const id = positional[0];
+      if (!id) {
+        process.stderr.write("用法：pulse bg thread <thread-id>\n");
+        return 2;
+      }
+      const result = await request(`/bg/thread/${encodeURIComponent(id)}`);
+      const entries = (result.entries ?? []) as Array<Record<string, unknown>>;
+      if (entries.length === 0) {
+        process.stdout.write("(该线程无任务)\n");
+        return 0;
+      }
+      for (const entry of entries) {
+        const task = entry.task as Record<string, unknown>;
+        const report = entry.report as Record<string, unknown> | null;
+        process.stdout.write(
+          `${String(task.id)} | ${String(task.status)} | ${String(task.threadId ?? "-")} | ${report ? String(report.summary).slice(0, 60) : "(无终态)"}\n`,
+        );
+      }
+      return 0;
+    }
+    if (sub === "notices") {
+      const session = typeof flags.session === "string" ? flags.session : positional[0];
+      if (!session) {
+        process.stderr.write("用法：pulse bg notices --session <ses_id>\n");
+        return 2;
+      }
+      const result = await request(`/bg/notices?sessionId=${encodeURIComponent(session)}`);
+      const notices = (result.notices ?? []) as Array<Record<string, unknown>>;
+      if (notices.length === 0) {
+        process.stdout.write("(无通知)\n");
+        return 0;
+      }
+      for (const notice of notices) {
+        process.stdout.write(
+          `[bg-notify] ${String(notice.fromSessionId ?? "unknown")} @${new Date(Number(notice.createdAt)).toISOString()} ${String(notice.message).slice(0, 100)}\n`,
+        );
+      }
+      return 0;
+    }
+    if (sub === "extract") {
+      const id = positional[0];
+      if (!id) {
+        process.stderr.write("用法：pulse bg extract <payload-id> [--kind diff|head]\n");
+        return 2;
+      }
+      const kind = typeof flags.kind === "string" ? flags.kind : "diff";
+      const result = await request(`/bg/payload/${encodeURIComponent(id)}/extract?kind=${encodeURIComponent(kind)}`, {
+        method: "POST",
+      });
+      process.stdout.write(`${String(result.path)} (${String(result.bytes)} bytes)\n`);
+      return 0;
+    }
+    process.stderr.write("用法：pulse bg spawn|list|inbox|receipts|cancel|thread|notices|extract\n");
     return 2;
   } catch (error) {
     process.stderr.write(`bg 失败：${(error as Error).message}\n`);

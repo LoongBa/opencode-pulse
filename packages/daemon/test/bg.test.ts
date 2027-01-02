@@ -471,6 +471,8 @@ describe("bg runtime", () => {
       progressAt: null,
       progressIndex: 0,
       lastSendHash: null,
+      threadId: null,
+      resultMode: "summary",
     }).task;
     store.finishBgTask({
       taskId: task.id,
@@ -564,6 +566,8 @@ describe("bg runtime", () => {
       progressAt: null,
       progressIndex: 0,
       lastSendHash: null,
+      threadId: null,
+      resultMode: "summary",
     });
 
     const handle = createBgRuntime({
@@ -910,11 +914,11 @@ describe("bg runtime", () => {
     await flush();
     const report = store.getBgReportByTask(item.task.id)!;
     expect(report.payloadId).toBeTruthy();
-    const first = bg.payloadGet(report.payloadId!, 0, 10)!;
+    const first = bg.payloadGet(report.payloadId!, { offset: 0, limit: 10 })!;
     expect(first.body).toHaveLength(10);
     expect(first.truncated).toBe(true);
     expect(first.total).toBe(body.length);
-    const all = bg.payloadGet(report.payloadId!, 0, body.length)!;
+    const all = bg.payloadGet(report.payloadId!, { offset: 0, limit: body.length })!;
     expect(all.truncated).toBe(false);
   });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
