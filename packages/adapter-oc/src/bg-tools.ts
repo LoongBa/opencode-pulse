@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { buildBgIdempotencyKey } from "../../core/src/bg.ts";
 import { fetchWithRetry } from "../../core/src/http-retry.ts";
 import { homedir } from "node:os";
@@ -18,6 +19,7 @@ export interface BgToolService {
     deadlineMin?: number;
   }) => Promise<unknown>;
   list: (ownerSessionId?: string) => Promise<unknown>;
+  health: () => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -39,13 +41,56 @@ export function resolveDaemonEndpoint(
   return { baseUrl: baseUrl.replace(/\/+$/, ""), token };
 }
 
+const CONNECTION_ERROR = /ECONNREFUSED|ECONNRESET|EPIPE|fetch failed|Unable to connect|socket hang up/i;
+let lastEnsureAt = 0;
+
+function daemonChecklist(endpoint: DaemonEndpoint, home: string): string {
+  return [
+    `daemon 不可达：${endpoint.baseUrl}`,
+    "已尝试自动拉起（每 60s 最多一次）。请依次检查：",
+    `1) 是否存在启动脚本：${join(home, "pulsed.cmd")}（Windows）或 pulse daemon start 是否可执行；`,
+    `2) 端口是否被占用：${endpoint.baseUrl}（可用 Get-NetTCPConnection -LocalPort 8787）；`,
+    `3) token 文件是否可读：${join(home, "token")}；`,
+    "4) 手动 `pulse daemon start` 看日志：%USERPROFILE%\\.config\\opencode\\pulse\\daemon.err.log。",
+  ].join("\n");
+}
+
+async function ensureDaemon(endpoint: DaemonEndpoint, home: string, fetchImpl: typeof fetch): Promise<boolean> {
+  const nowMs = Date.now();
+  if (nowMs - lastEnsureAt < 60_000) return false;
+  lastEnsureAt = nowMs;
+  const cmdPath = join(home, "pulsed.cmd");
+  if (!existsSync(cmdPath)) return false;
+  try {
+    const child =
+      process.platform === "win32"
+        ? spawn("cmd.exe", ["/c", cmdPath], { detached: true, stdio: "ignore", windowsHide: true })
+        : spawn("sh", ["-lc", `nohup "${cmdPath}" >/dev/null 2>&1 &`], { detached: true, stdio: "ignore" });
+    child.unref();
+  } catch {
+    return false;
+  }
+  for (let i = 0; i < 40; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    try {
+      const response = await fetchImpl(`${endpoint.baseUrl}/health`, { signal: AbortSignal.timeout(1500) });
+      if (response.ok) return true;
+    } catch {
+      void 0;
+    }
+  }
+  return false;
+}
+
 export function createHttpBgToolService(options: {
   endpoint: DaemonEndpoint;
   fetchImpl?: typeof fetch;
+  home?: string;
 }): BgToolService {
   const doFetch = options.fetchImpl ?? fetch;
-  const request = async (path: string, init: RequestInit = {}): Promise<unknown> => {
-    const response = await fetchWithRetry(doFetch, `${options.endpoint.baseUrl}${path}`, {
+  const home = options.home ?? (process.env.PULSE_HOME?.trim() || join(homedir(), ".config", "opencode", "pulse"));
+  const send = (path: string, init: RequestInit = {}): Promise<Response> =>
+    fetchWithRetry(doFetch, `${options.endpoint.baseUrl}${path}`, {
       signal: init.signal ?? AbortSignal.timeout(10_000),
       ...init,
       headers: {
@@ -54,6 +99,23 @@ export function createHttpBgToolService(options: {
         ...(init.headers as Record<string, string> | undefined),
       },
     });
+
+  const request = async (path: string, init: RequestInit = {}): Promise<unknown> => {
+    let response: Response;
+    try {
+      response = await send(path, init);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!CONNECTION_ERROR.test(message)) throw error;
+      const started = await ensureDaemon(options.endpoint, home, doFetch);
+      if (!started) throw new Error(daemonChecklist(options.endpoint, home));
+      try {
+        response = await send(path, init);
+      } catch (retryError) {
+        const retryMessage = retryError instanceof Error ? retryError.message : String(retryError);
+        throw new Error(`${daemonChecklist(options.endpoint, home)}\n原始错误：${retryMessage}`);
+      }
+    }
     const text = await response.text();
     if (!response.ok) throw new Error(`daemon ${response.status}: ${text.slice(0, 300)}`);
     try {
@@ -96,6 +158,7 @@ export function createHttpBgToolService(options: {
     attach: (input) => request("/bg/attach", { method: "POST", body: JSON.stringify(input) }),
     list: (ownerSessionId) =>
       request(`/bg/list${ownerSessionId ? `?ownerSessionId=${encodeURIComponent(ownerSessionId)}` : ""}`),
+    health: () => request(`/bg/health`),
     inbox: (sessionId) => request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId }) }),
   };
 }
@@ -183,6 +246,13 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
             ? input.ownerSessionId
             : context.sessionId,
         ),
+    },
+    {
+      name: "bg_health",
+      description:
+        "检查后台回传链路是否可用：daemon 版本、bg capability、OC 可达性、最近 tick 与队列（运行中/未投递/死信）。连不上时返回可操作的排查清单。",
+      inputSchema: { type: "object", properties: {} },
+      handler: async () => service.health(),
     },
     {
       name: "bg_cancel",

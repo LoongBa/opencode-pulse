@@ -80,11 +80,29 @@ describe("bg 工具映射", () => {
       notify: async () => ({}),
       attach: async () => ({}),
       list: async () => ({}),
+      health: async () => ({}),
       inbox: async () => ({}),
     });
     const result = (await tools.find((tool) => tool.name === "bg_spawn")!.handler({ prompt: "do" }, {})) as {
       ok: boolean;
     };
     expect(result.ok).toBe(false);
+  });
+
+  test("daemon 连不上时返回可操作清单（含自动拉起提示）", async () => {
+    const home = tempHome();
+    try {
+      const service = createHttpBgToolService({
+        endpoint: { baseUrl: "http://127.0.0.1:59999", token: "t" },
+        home,
+        fetchImpl: (async () => {
+          throw new Error("ECONNREFUSED: Unable to connect");
+        }) as unknown as typeof fetch,
+      });
+      await expect(service.health()).rejects.toThrow(/不可达/);
+      await expect(service.health()).rejects.toThrow(/pulsed\.cmd/);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

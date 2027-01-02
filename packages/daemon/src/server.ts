@@ -178,6 +178,8 @@ export function renderDashboard(jobs: PulseJob[], store: Store, heartbeatAt: num
 </body></html>`;
 }
 
+export const DAEMON_VERSION = "2.9.10";
+
 export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
   const home = options.home ?? process.env.PULSE_HOME ?? join(homedir(), ".config", "opencode", "pulse");
   const jobsDir = join(home, "jobs");
@@ -490,7 +492,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         const tickAt = Number(store.kvGet("tick_at") ?? "0") || null;
         const portrait = {
           ok: true,
-          version: "2.9.9",
+          version: DAEMON_VERSION,
           heartbeatAgeSec: heartbeatAt ? Math.round((now() - heartbeatAt) / 1000) : null,
           tickAgeSec: tickAt ? Math.round((now() - tickAt) / 1000) : null,
           jobs: loadJobs().length,
@@ -766,6 +768,19 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         } catch (error) {
           return json({ ok: false, error: (error as Error).message }, 503);
         }
+      }
+      if (pathname === "/bg/health" && req.method === "GET") {
+        return json({
+          ok: true,
+          version: DAEMON_VERSION,
+          capability: bgRuntime.capability,
+          lastTickAt: store.kvGet("bg_tick_at"),
+          hostState: store.kvGet("bg_host_state"),
+          running: store.listBgTasks({ statuses: ["spawning", "running"] }).length,
+          pendingReports: store.listBgReports({ deliveryStates: ["pending", "deferred", "delivering"] }).length,
+          deadReports: store.listBgReports({ deliveryStates: ["dead"] }).length,
+          pendingNotices: store.listPendingBgNotices().length,
+        });
       }
       if (pathname === "/bg/list" && req.method === "GET") {
         const owner = url.searchParams.get("ownerSessionId") ?? undefined;

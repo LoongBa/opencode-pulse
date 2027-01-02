@@ -439,7 +439,7 @@ export function registerPulsePlugin(api: OcPluginApi, runtime: PulseRuntime): vo
 
   const endpoint = resolveDaemonEndpoint(process.env, runtime.home);
   if (endpoint) {
-    const bgService = createHttpBgToolService({ endpoint });
+    const bgService = createHttpBgToolService({ endpoint, home: runtime.home });
     for (const tool of createBgTools(bgService)) api.tool(tool);
   }
 }
