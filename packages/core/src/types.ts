@@ -430,6 +430,8 @@ export interface BgReport {
   failureClass: string | null;
   summary: string;
   artifacts: string[];
+  payloadId: string | null;
+  sourceMessageId: string | null;
   createdAt: number;
   deliveryState: BgDeliveryState;
   deadReason: BgDeadReason | null;

@@ -897,6 +897,26 @@ describe("bg runtime", () => {
     expect(rows[0]?.title).toContain("任务甲");
     expect(JSON.stringify(rows[0])).not.toContain("summary");
   });
+  test("payload 可按 offset/limit 分页读取", async () => {
+    clock = 1_000;
+    const store = openStore();
+    const oc = fakeOc();
+    const bg = await runtime(store, oc);
+    const item = await bg.spawn({ idempotencyKey: "page-1", ownerSessionId: "ses_owner", prompt: "do" });
+    const child = store.getBgTask(item.task.id)!.childSessionId!;
+    const body = "0123456789".repeat(500) + "\npulse:done 完成";
+    oc.messages.set(child, [{ id: "m_page", type: "assistant", text: body }]);
+    oc.handler?.({ type: "session.idle", created: 2_000, data: { sessionID: child } });
+    await flush();
+    const report = store.getBgReportByTask(item.task.id)!;
+    expect(report.payloadId).toBeTruthy();
+    const first = bg.payloadGet(report.payloadId!, 0, 10)!;
+    expect(first.body).toHaveLength(10);
+    expect(first.truncated).toBe(true);
+    expect(first.total).toBe(body.length);
+    const all = bg.payloadGet(report.payloadId!, 0, body.length)!;
+    expect(all.truncated).toBe(false);
+  });
   test("degraded 与恢复各弹一次 toast，不重复刷屏", async () => {
     clock = 1_000;
     const store = openStore();

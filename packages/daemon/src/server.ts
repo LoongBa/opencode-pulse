@@ -92,6 +92,8 @@ export interface DaemonHandle {
       deadlineMin?: number;
     }) => Promise<{ task: unknown; duplicated: boolean }>;
     list: (ownerSessionId?: string) => Array<unknown>;
+    payloadList: (taskId: string) => Array<unknown>;
+    payloadGet: (id: string, offset?: number, limit?: number) => unknown;
     notify: (input: {
       fromSessionId: string | null;
       toSessionId: string;
@@ -178,7 +180,7 @@ export function renderDashboard(jobs: PulseJob[], store: Store, heartbeatAt: num
 </body></html>`;
 }
 
-export const DAEMON_VERSION = "2.9.10";
+export const DAEMON_VERSION = "2.10.0";
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
   const home = options.home ?? process.env.PULSE_HOME ?? join(homedir(), ".config", "opencode", "pulse");
@@ -769,7 +771,20 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           return json({ ok: false, error: (error as Error).message }, 503);
         }
       }
-      if (pathname === "/bg/health" && req.method === "GET") {
+      const bgPayloadMatch = /^\/bg\/payload\/([^/]+)$/.exec(pathname);
+      if (bgPayloadMatch && req.method === "GET") {
+        const id = decodeURIComponent(bgPayloadMatch[1] ?? "");
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "4000");
+        const payload = bgRuntime.payloadGet(id, Number.isFinite(offset) ? offset : 0, Number.isFinite(limit) ? limit : 4000);
+        if (!payload) return json({ ok: false, error: "payload not found" }, 404);
+        return json({ ok: true, ...(payload as Record<string, unknown>) });
+      }
+      if (pathname === "/bg/payloads" && req.method === "GET") {
+        const taskId = url.searchParams.get("taskId") ?? "";
+        if (!taskId) return json({ ok: false, error: "taskId 必填" }, 400);
+        return json({ ok: true, payloads: bgRuntime.payloadList(taskId) });
+      }      if (pathname === "/bg/health" && req.method === "GET") {
         return json({
           ok: true,
           version: DAEMON_VERSION,
@@ -925,6 +940,8 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         deadlineMin?: number;
       }) => bgRuntime.attach(input),
       list: (ownerSessionId?: string) => bgRuntime.list(ownerSessionId),
+      payloadList: (taskId: string) => bgRuntime.payloadList(taskId),
+      payloadGet: (id: string, offset?: number, limit?: number) => bgRuntime.payloadGet(id, offset, limit),
       notify: (input: {
         fromSessionId: string | null;
         toSessionId: string;

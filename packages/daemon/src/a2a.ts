@@ -78,7 +78,7 @@ export function buildAgentCard(ctx: A2AContext): unknown {
   return {
     name: "opencode-pulse",
     description: "Local unattended scheduler (cron/events/loops) with hard gates",
-    version: "2.9.10",
+    version: "2.10.0",
     url: `${ctx.baseUrl}/a2a`,
     capabilities: { streaming: false, pushNotifications: false },
     defaultInputModes: ["text/plain"],

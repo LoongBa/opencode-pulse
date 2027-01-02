@@ -273,6 +273,22 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX IF NOT EXISTS idx_bg_notices_pending ON bg_notices(delivered_at, created_at);
   `,
+  `
+  CREATE TABLE IF NOT EXISTS bg_payloads (
+    id TEXT PRIMARY KEY,
+    task_id TEXT,
+    source_session_id TEXT,
+    message_id TEXT,
+    content_type TEXT NOT NULL DEFAULT 'text/markdown',
+    body TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_bg_payloads_task ON bg_payloads(task_id, created_at);
+  ALTER TABLE bg_reports ADD COLUMN payload_id TEXT;
+  ALTER TABLE bg_reports ADD COLUMN source_message_id TEXT;
+  `,
 ];
 
 interface JobRow {
@@ -369,6 +385,8 @@ interface BgReportRow {
   failure_class: string | null;
   summary: string;
   artifacts: string | null;
+  payload_id: string | null;
+  source_message_id: string | null;
   created_at: number;
   delivery_state: string;
   dead_reason: string | null;
@@ -434,6 +452,8 @@ function toBgReport(row: BgReportRow): BgReport {
     failureClass: row.failure_class,
     summary: row.summary,
     artifacts,
+    payloadId: row.payload_id,
+    sourceMessageId: row.source_message_id,
     createdAt: row.created_at,
     deliveryState: row.delivery_state as BgDeliveryState,
     deadReason: row.dead_reason as BgDeadReason | null,
@@ -1746,6 +1766,75 @@ export class Store {
     }>;
   }
 
+  insertBgPayload(payload: {
+    id: string;
+    taskId: string | null;
+    sourceSessionId: string | null;
+    messageId: string | null;
+    body: string;
+    sha256: string;
+    createdAt: number;
+    expiresAt: number | null;
+  }): void {
+    this.db
+      .query(
+        `INSERT INTO bg_payloads (id, task_id, source_session_id, message_id, body, sha256, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        payload.id,
+        payload.taskId,
+        payload.sourceSessionId,
+        payload.messageId,
+        payload.body,
+        payload.sha256,
+        payload.createdAt,
+        payload.expiresAt,
+      );
+  }
+
+  getBgPayload(id: string): {
+    id: string;
+    taskId: string | null;
+    sourceSessionId: string | null;
+    messageId: string | null;
+    body: string;
+    sha256: string;
+    createdAt: number;
+  } | null {
+    return this.db
+      .query(
+        `SELECT id, task_id AS taskId, source_session_id AS sourceSessionId, message_id AS messageId,
+                body, sha256, created_at AS createdAt
+           FROM bg_payloads WHERE id = ?`,
+      )
+      .get(id) as
+      | {
+          id: string;
+          taskId: string | null;
+          sourceSessionId: string | null;
+          messageId: string | null;
+          body: string;
+          sha256: string;
+          createdAt: number;
+        }
+      | null;
+  }
+
+  listBgPayloads(taskId: string, limit = 20): Array<{ id: string; size: number; createdAt: number; messageId: string | null }> {
+    return this.db
+      .query(
+        `SELECT id, length(body) AS size, created_at AS createdAt, message_id AS messageId
+           FROM bg_payloads WHERE task_id = ? ORDER BY created_at DESC LIMIT ?`,
+      )
+      .all(taskId, limit) as Array<{ id: string; size: number; createdAt: number; messageId: string | null }>;
+  }
+
+  pruneBgPayloads(now: number): number {
+    const result = this.db.query("DELETE FROM bg_payloads WHERE expires_at IS NOT NULL AND expires_at < ?").run(now);
+    return Number(result.changes ?? 0);
+  }
+
   setBgTaskSendHash(id: string, hash: string): void {
     this.db.query("UPDATE bg_tasks SET last_send_hash = ? WHERE id = ?").run(hash, id);
   }
@@ -1795,6 +1884,7 @@ export class Store {
     summary: string;
     artifacts?: string[];
     lastMessageId?: string | null;
+    payloadId?: string | null;
     at: number;
     reportId: string;
     reportCreatedAt: number;
@@ -1818,8 +1908,8 @@ export class Store {
         .query(
           `INSERT INTO bg_reports (
             id, task_id, parent_session_id, child_session_id, status, failure_class, summary, artifacts,
-            created_at, delivery_state
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+            created_at, delivery_state, payload_id, source_message_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
           ON CONFLICT(task_id) DO NOTHING`,
         )
         .run(
@@ -1832,6 +1922,8 @@ export class Store {
           input.summary,
           JSON.stringify(input.artifacts ?? []),
           input.reportCreatedAt,
+          input.payloadId ?? null,
+          input.lastMessageId ?? null,
         );
       this.appendBgJournal({
         taskId: input.taskId,

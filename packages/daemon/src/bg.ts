@@ -71,6 +71,8 @@ export interface BgRuntimeHandle {
     mode?: "single" | "multi" | "watch";
     deadlineMin?: number;
   }) => Promise<{ task: BgTask; duplicated: boolean }>;
+  payloadList: (taskId: string) => Array<{ id: string; size: number; createdAt: number; messageId: string | null }>;
+  payloadGet: (id: string, offset?: number, limit?: number) => { id: string; body: string; truncated: boolean; total: number } | null;
   list: (ownerSessionId?: string) => Array<{
     id: string;
     status: string;
@@ -497,6 +499,8 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
       const lastPrune = Number(store.kvGet("bg_prune_at") ?? "0") || 0;
       if (at - lastPrune > 3_600_000) {
         const removed = store.pruneBg(at, retentionDays * 86_400_000);
+        const prunedPayloads = store.pruneBgPayloads(at);
+        if (prunedPayloads > 0) log("info", "bg.payload_pruned", { removed: prunedPayloads });
         if (removed > 0) log("info", "bg.pruned", { removed });
         store.kvSet("bg_prune_at", String(at), at);
       }
@@ -768,6 +772,19 @@ export function createBgRuntime(options: BgRuntimeOptions): BgRuntimeHandle {
         lastTouchAt.set(result.task.id, now());
       }
       return { task: (store.getBgTask(result.task.id) ?? result.task) as BgTask, duplicated: result.duplicated };
+    },
+    payloadList: (taskId: string) => store.listBgPayloads(taskId),
+    payloadGet: (id: string, offset = 0, limit = 4000) => {
+      const payload = store.getBgPayload(id);
+      if (!payload) return null;
+      const start = Math.max(0, offset);
+      const end = Math.max(start, start + Math.max(1, limit));
+      return {
+        id: payload.id,
+        body: payload.body.slice(start, end),
+        truncated: payload.body.length > end,
+        total: payload.body.length,
+      };
     },
     list: (ownerSessionId?: string) =>
       store.listBgTasks(ownerSessionId ? { ownerSessionId } : {}).map((task) => ({

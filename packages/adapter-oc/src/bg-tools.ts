@@ -20,6 +20,8 @@ export interface BgToolService {
   }) => Promise<unknown>;
   list: (ownerSessionId?: string) => Promise<unknown>;
   health: () => Promise<unknown>;
+  payloadList: (taskId: string) => Promise<unknown>;
+  payloadGet: (id: string, offset?: number, limit?: number) => Promise<unknown>;
   inbox: (sessionId: string) => Promise<unknown>;
 }
 
@@ -159,6 +161,11 @@ export function createHttpBgToolService(options: {
     list: (ownerSessionId) =>
       request(`/bg/list${ownerSessionId ? `?ownerSessionId=${encodeURIComponent(ownerSessionId)}` : ""}`),
     health: () => request(`/bg/health`),
+    payloadList: (taskId) => request(`/bg/payloads?taskId=${encodeURIComponent(taskId)}`),
+    payloadGet: (id, offset, limit) =>
+      request(
+        `/bg/payload/${encodeURIComponent(id)}?offset=${offset ?? 0}&limit=${limit ?? 4000}`,
+      ),
     inbox: (sessionId) => request("/bg/inbox", { method: "POST", body: JSON.stringify({ sessionId }) }),
   };
 }
@@ -253,6 +260,32 @@ export function createBgTools(service: BgToolService): OcToolDefinition[] {
         "检查后台回传链路是否可用：daemon 版本、bg capability、OC 可达性、最近 tick 与队列（运行中/未投递/死信）。连不上时返回可操作的排查清单。",
       inputSchema: { type: "object", properties: {} },
       handler: async () => service.health(),
+    },
+    {
+      name: "bg_payload_get",
+      description:
+        "按 ID 读取后台任务/通知的完整内容（分页）。[bg-result] 里的 payload=<id> 就是它。用于替代“把全文落文件再回传路径”。",
+      inputSchema: {
+        type: "object",
+        required: ["payloadId"],
+        properties: {
+          payloadId: { type: "string" },
+          offset: { type: "number", description: "默认 0" },
+          limit: { type: "number", description: "默认 4000 字" },
+        },
+      },
+      handler: async (input) =>
+        service.payloadGet(
+          String(input.payloadId ?? ""),
+          typeof input.offset === "number" ? input.offset : undefined,
+          typeof input.limit === "number" ? input.limit : undefined,
+        ),
+    },
+    {
+      name: "bg_payload_list",
+      description: "列出某个任务的 payload（id/大小/时间/来源消息 ID），用于确认有哪些全文可取。",
+      inputSchema: { type: "object", required: ["taskId"], properties: { taskId: { type: "string" } } },
+      handler: async (input) => service.payloadList(String(input.taskId ?? "")),
     },
     {
       name: "bg_cancel",

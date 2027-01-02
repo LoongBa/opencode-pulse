@@ -52,6 +52,27 @@ describe("bg 摘要与 artifacts", () => {
     expect(text).toContain("已截断");
     expect(text.length).toBeLessThan(700);
   });
+  test("finalize 落 payload 全文，report 带 payloadId 与来源消息", () => {
+    const store = openStore();
+    const bg = new BgService({ store, now: () => 1_000, log: silentLog });
+    const { task } = bg.spawn({ idempotencyKey: "pl-1", ownerSessionId: "ses_p", prompt: "do" });
+    bg.attachChild(task.id, "ses_c");
+    const longText = "第一段很长的内容。".repeat(200) + "\npulse:done 完成，见 docs/x.md";
+    const report = bg.finalize({
+      taskId: task.id,
+      status: "completed",
+      text: longText,
+      lastMessageId: "msg_1",
+      actor: "daemon",
+    })!;
+    expect(report.payloadId).toBeTruthy();
+    expect(report.sourceMessageId).toBe("msg_1");
+    const payload = store.getBgPayload(report.payloadId!)!;
+    expect(payload.body).toBe(longText);
+    expect(payload.body.length).toBeGreaterThan(1000);
+    expect(payload.messageId).toBe("msg_1");
+    expect(renderBgResult(report)).toContain("payload:");
+  });
   test("bg_notify 文本带来源与不可信声明", () => {
     const text = renderBgNotice({ fromSessionId: "ses_worker", message: "完成：改了 3 个文件 | 证据: docs/a.md" });
     expect(text).toContain("[bg-notify] from=ses_worker");
@@ -124,6 +145,8 @@ describe("bg 摘要与 artifacts", () => {
       failureClass: null,
       summary: "完成",
       artifacts: ["docs/a.md"],
+      payloadId: null,
+      sourceMessageId: null,
       createdAt: 1,
       deliveryState: "pending" as const,
       deadReason: null,
