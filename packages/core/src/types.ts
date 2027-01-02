@@ -392,6 +392,21 @@ export type BgCheckpoint =
   | "send"
   | "drift";
 
+export type MailTargetKind = "app" | "session";
+
+export interface AppMail {
+  id: string;
+  fromApp: string;
+  toApp: string;
+  targetKind: MailTargetKind;
+  targetRef: string;
+  body: string;
+  createdAt: number;
+  notifiedAt: number | null;
+  readAt: number | null;
+  expiresAt: number | null;
+}
+
 export interface BgTask {
   id: string;
   idempotencyKey: string;

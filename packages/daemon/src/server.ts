@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { buildAgentCard, handleA2A, handleA2aStream, runDueCallbacks } from "./a2a.ts";
 import type { A2AContext } from "./a2a.ts";
 import { createBgRuntime } from "./bg.ts";
+import { createAppMail } from "./mail.ts";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -101,6 +102,14 @@ export interface DaemonHandle {
       noReply?: boolean;
     }) => Promise<unknown>;
   };
+  mail: {
+    send: (input: { to: string; body: string; from?: string | null }) =>
+      | { ok: true; mail: unknown }
+      | { ok: false; error: string };
+    pull: (input: { app: string; limit?: number; peek?: boolean }) => Array<unknown>;
+    counts: () => Array<{ app: string; unread: number }>;
+    dispatchOnce: () => Promise<number>;
+  };
 }
 
 function json(data: unknown, status = 200): Response {
@@ -180,7 +189,7 @@ export function renderDashboard(jobs: PulseJob[], store: Store, heartbeatAt: num
 </body></html>`;
 }
 
-export const DAEMON_VERSION = "2.10.0";
+export const DAEMON_VERSION = "2.11.0";
 
 export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHandle> {
   const home = options.home ?? process.env.PULSE_HOME ?? join(homedir(), ".config", "opencode", "pulse");
@@ -275,6 +284,24 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
     progressMax: options.bg?.progressMax,
     circuitPer5Min: options.bg?.circuitPer5Min,
     notifyDesktop: options.bg?.notifyDesktop,
+  });
+
+  const appMail = createAppMail({
+    store,
+    log,
+    now,
+    secrets,
+    notifyDesktop: options.bg?.notifyDesktop,
+    notifySession: async (input) => {
+      await bgRuntime.notify({
+        fromSessionId: input.fromSessionId,
+        toSessionId: input.toSessionId,
+        message: input.message,
+        noReply: true,
+      });
+      return { ok: true };
+    },
+    tickMs: options.bg?.tickMs,
   });
 
   const loadJobs = (): PulseJob[] => loadJobsFromDirs([join(workdir(), ".pulse", "jobs"), jobsDir]).jobs;
@@ -507,7 +534,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         if (!loopback && !authorized(req)) return json({ ok: false, error: "unauthorized" }, 401);
         return json(buildAgentCard(a2aContext()));
       }
-      if (pathname.startsWith("/bg/")) {
+      if (pathname.startsWith("/bg/") || pathname.startsWith("/mail/")) {
         const bgCaller = resolveCaller(req);
         if (!bgCaller) return json({ ok: false, error: "unauthorized" }, 401);
         if (bgCaller !== "owner") return json({ ok: false, error: "owner token required" }, 403);
@@ -771,6 +798,28 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
           return json({ ok: false, error: (error as Error).message }, 503);
         }
       }
+      if (pathname === "/mail/send" && req.method === "POST") {
+        const body = (await req.json().catch(() => null)) as { to?: string; text?: string; from?: string } | null;
+        const to = typeof body?.to === "string" ? body.to : "";
+        const text = typeof body?.text === "string" ? body.text : "";
+        const result = appMail.send({ to, body: text, from: typeof body?.from === "string" ? body.from : null });
+        if (!result.ok) return json({ ok: false, error: result.error }, 400);
+        return json({ ok: true, mail: result.mail });
+      }
+      if (pathname === "/mail/pull" && req.method === "GET") {
+        const app = url.searchParams.get("app") ?? "";
+        if (!app) return json({ ok: false, error: "app 必填" }, 400);
+        const limit = Number(url.searchParams.get("limit") ?? "20");
+        const mails = appMail.pull({
+          app,
+          limit: Number.isFinite(limit) ? limit : 20,
+          peek: url.searchParams.get("peek") === "1",
+        });
+        return json({ ok: true, count: mails.length, mails });
+      }
+      if (pathname === "/mail/counts" && req.method === "GET") {
+        return json({ ok: true, counts: appMail.counts() });
+      }
       const bgPayloadMatch = /^\/bg\/payload\/([^/]+)$/.exec(pathname);
       if (bgPayloadMatch && req.method === "GET") {
         const id = decodeURIComponent(bgPayloadMatch[1] ?? "");
@@ -915,6 +964,7 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
 
   boundPort = server.port ?? boundPort;
   await bgRuntime.start();
+  appMail.start();
   return {
     port: server.port ?? 0,
     baseUrl: `http://${options.hostname ?? "127.0.0.1"}:${server.port}`,
@@ -949,11 +999,18 @@ export async function startDaemon(options: DaemonOptions = {}): Promise<DaemonHa
         noReply?: boolean;
       }) => bgRuntime.notify(input),
     },
+    mail: {
+      send: (input) => appMail.send(input),
+      pull: (input) => appMail.pull(input),
+      counts: () => appMail.counts(),
+      dispatchOnce: () => appMail.dispatchOnce(),
+    },
     stop: async () => {
       clearInterval(heartbeat);
       clearInterval(ticker);
       clearInterval(callbackTimer);
       a2aCallbackAbort.abort();
+      appMail.stop();
       await bgRuntime.stop();
       if (inflightCallbacks) {
         try {

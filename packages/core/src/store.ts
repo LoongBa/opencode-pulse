@@ -3,6 +3,7 @@ import { getZonedParts } from "./zoned.ts";
 import type {
   A2aCallbackRow,
   A2aCallbackState,
+  AppMail,
   BgCheckpoint,
   BgDeadReason,
   BgDeliveryState,
@@ -18,6 +19,9 @@ import type {
   StepRecord,
   TriggerKind,
 } from "./types.ts";
+
+const MAIL_QUERY_MAX = 200;
+const MAIL_RETENTION_ROWS = 1000;
 
 export interface NewRunInput {
   id: string;
@@ -288,6 +292,21 @@ const MIGRATIONS: string[] = [
   CREATE INDEX IF NOT EXISTS idx_bg_payloads_task ON bg_payloads(task_id, created_at);
   ALTER TABLE bg_reports ADD COLUMN payload_id TEXT;
   ALTER TABLE bg_reports ADD COLUMN source_message_id TEXT;
+  `,
+  `
+  CREATE TABLE IF NOT EXISTS app_mail (
+    id TEXT PRIMARY KEY,
+    from_app TEXT NOT NULL,
+    to_app TEXT NOT NULL,
+    target_kind TEXT NOT NULL DEFAULT 'app',
+    target_ref TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    notified_at INTEGER,
+    read_at INTEGER,
+    expires_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_app_mail_unread ON app_mail(to_app, read_at, created_at);
   `,
 ];
 
@@ -1833,6 +1852,95 @@ export class Store {
   pruneBgPayloads(now: number): number {
     const result = this.db.query("DELETE FROM bg_payloads WHERE expires_at IS NOT NULL AND expires_at < ?").run(now);
     return Number(result.changes ?? 0);
+  }
+
+  insertAppMail(mail: AppMail): void {
+    this.db
+      .query(
+        `INSERT INTO app_mail (id, from_app, to_app, target_kind, target_ref, body, created_at, notified_at, read_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        mail.id,
+        mail.fromApp,
+        mail.toApp,
+        mail.targetKind,
+        mail.targetRef,
+        mail.body,
+        mail.createdAt,
+        mail.notifiedAt,
+        mail.readAt,
+        mail.expiresAt,
+      );
+  }
+
+  listAppMail(toApp: string, options: { unreadOnly?: boolean; unnotifiedOnly?: boolean; limit?: number } = {}): AppMail[] {
+    const where = ["to_app = ?"];
+    if (options.unreadOnly !== false) where.push("read_at IS NULL");
+    if (options.unnotifiedOnly) where.push("notified_at IS NULL");
+    const limit = Math.max(1, Math.min(options.limit ?? 20, MAIL_QUERY_MAX));
+    return this.db
+      .query(
+        `SELECT id, from_app AS fromApp, to_app AS toApp, target_kind AS targetKind, target_ref AS targetRef,
+                body, created_at AS createdAt, notified_at AS notifiedAt, read_at AS readAt, expires_at AS expiresAt
+           FROM app_mail WHERE ${where.join(" AND ")} ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(toApp, limit) as AppMail[];
+  }
+
+  countAppMail(toApp: string, unreadOnly = true): number {
+    const sql = unreadOnly
+      ? "SELECT COUNT(*) AS n FROM app_mail WHERE to_app = ? AND read_at IS NULL"
+      : "SELECT COUNT(*) AS n FROM app_mail WHERE to_app = ?";
+    const row = this.db.query(sql).get(toApp) as { n: number } | null;
+    return Number(row?.n ?? 0);
+  }
+
+  listPendingAppMail(limit = 5): AppMail[] {
+    return this.db
+      .query(
+        `SELECT id, from_app AS fromApp, to_app AS toApp, target_kind AS targetKind, target_ref AS targetRef,
+                body, created_at AS createdAt, notified_at AS notifiedAt, read_at AS readAt, expires_at AS expiresAt
+           FROM app_mail
+          WHERE target_kind = 'app' AND read_at IS NULL AND notified_at IS NULL
+          ORDER BY created_at ASC LIMIT ?`,
+      )
+      .all(Math.max(1, Math.min(limit, MAIL_QUERY_MAX))) as AppMail[];
+  }
+
+  listAppMailApps(): string[] {
+    const rows = this.db
+      .query("SELECT DISTINCT to_app AS app FROM app_mail WHERE target_kind = 'app' ORDER BY to_app")
+      .all() as Array<{ app: string }>;
+    return rows.map((row) => row.app);
+  }
+
+  markAppMailRead(ids: string[], at: number): number {
+    if (ids.length === 0) return 0;
+    const stmt = this.db.query("UPDATE app_mail SET read_at = ? WHERE id = ? AND read_at IS NULL");
+    let changed = 0;
+    for (const id of ids) changed += Number(stmt.run(at, id).changes ?? 0);
+    return changed;
+  }
+
+  markAppMailNotified(ids: string[], at: number): void {
+    if (ids.length === 0) return;
+    const stmt = this.db.query("UPDATE app_mail SET notified_at = ? WHERE id = ? AND notified_at IS NULL");
+    for (const id of ids) stmt.run(at, id);
+  }
+
+  pruneAppMail(now: number): number {
+    const expired = this.db.query("DELETE FROM app_mail WHERE expires_at IS NOT NULL AND expires_at < ?").run(now);
+    let removed = Number(expired.changes ?? 0);
+    const overflow = this.db
+      .query(
+        `DELETE FROM app_mail WHERE id IN (
+           SELECT id FROM app_mail WHERE read_at IS NOT NULL ORDER BY created_at DESC LIMIT -1 OFFSET ?
+         )`,
+      )
+      .run(MAIL_RETENTION_ROWS);
+    removed += Number(overflow.changes ?? 0);
+    return removed;
   }
 
   setBgTaskSendHash(id: string, hash: string): void {

@@ -170,6 +170,9 @@ function usage(): void {
       "  bg inbox --session <ses_id>                  补收未读终态结果（并标记已读）",
       "  bg receipts <task-id>                        任务 + 回传 + 台账",
       "  bg cancel <task-id>",
+      "  mail send --to <app|oc:ses_id> [--from app] --text \"...\"   跨应用投递一条消息",
+      "  mail pull [--app deveco] [--limit 20] [--peek 1]            拉取并标记已读（--peek 不标记）",
+      "  mail counts                          各应用未读数",
       "  hook install|remove [--hook pre-push|post-commit] [--job <id>]  安装 git 钩子",
       "",
     ].join("\n"),
@@ -930,6 +933,75 @@ async function cmdBg(rest: string[]): Promise<number> {
   }
 }
 
+async function cmdMail(rest: string[]): Promise<number> {
+  const [sub, ...args] = rest;
+  const { positional, flags } = parseFlags(args);
+  const baseUrl = process.env.PULSE_DAEMON_URL?.trim() || `http://127.0.0.1:${process.env.PULSE_PORT ?? "8787"}`;
+  const token = loadOrCreateToken(HOME);
+  const request = async (path: string, init: RequestInit = {}): Promise<Record<string, unknown>> => {
+    const response = await fetchWithRetry(fetch, `${baseUrl.replace(/\/+$/, "")}${path}`, {
+      ...init,
+      headers: {
+        "content-type": "application/json",
+        "x-pulse-token": token,
+        ...(init.headers as Record<string, string> | undefined),
+      },
+      signal: AbortSignal.timeout(10_000),
+    });
+    const text = await response.text();
+    if (!response.ok) throw new Error(`daemon ${response.status}: ${text.slice(0, 300)}`);
+    return JSON.parse(text) as Record<string, unknown>;
+  };
+  try {
+    if (sub === "send") {
+      const to = typeof flags.to === "string" ? flags.to : "";
+      const text = typeof flags.text === "string" ? flags.text : positional.join(" ").trim();
+      if (!to || !text) {
+        process.stderr.write('用法：pulse mail send --to <app|oc:ses_id> [--from app] --text "..."\n');
+        return 2;
+      }
+      const body: Record<string, unknown> = { to, text };
+      if (typeof flags.from === "string") body.from = flags.from;
+      const result = await request("/mail/send", { method: "POST", body: JSON.stringify(body) });
+      const mail = result.mail as Record<string, unknown>;
+      process.stdout.write(`已投递 ${String(mail.id)} -> ${to}\n`);
+      return 0;
+    }
+    if (sub === "pull") {
+      const app = typeof flags.app === "string" ? flags.app : (process.env.PULSE_MAIL_APP ?? "deveco");
+      const query = new URLSearchParams({ app });
+      if (typeof flags.limit === "string") query.set("limit", flags.limit);
+      if (flags.peek === true || flags.peek === "1") query.set("peek", "1");
+      const result = await request(`/mail/pull?${query.toString()}`);
+      const mails = (result.mails ?? []) as Array<Record<string, unknown>>;
+      if (mails.length === 0) {
+        process.stdout.write("无新消息\n");
+        return 0;
+      }
+      for (const mail of mails) {
+        const body = String(mail.body ?? "").replace(/\s+/g, " ").slice(0, 200);
+        process.stdout.write(`[mail ${String(mail.id)}] from=${String(mail.fromApp)} @${new Date(Number(mail.createdAt)).toISOString()} ${body}\n`);
+      }
+      return 0;
+    }
+    if (sub === "counts") {
+      const result = await request("/mail/counts");
+      const counts = (result.counts ?? []) as Array<{ app: string; unread: number }>;
+      if (counts.length === 0) {
+        process.stdout.write("(无邮件)\n");
+        return 0;
+      }
+      for (const item of counts) process.stdout.write(`${item.app}: ${item.unread} 封未读\n`);
+      return 0;
+    }
+    process.stderr.write("用法：pulse mail send|pull|counts\n");
+    return 2;
+  } catch (error) {
+    process.stderr.write(`mail 失败：${(error as Error).message}\n`);
+    return 1;
+  }
+}
+
 async function main(argv: string[]): Promise<number> {
   const [command, ...rest] = argv;
   if (!command || command === "help" || command === "--help") {
@@ -937,6 +1009,7 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
   if (command === "bg") return cmdBg(rest);
+  if (command === "mail") return cmdMail(rest);
   const store = new Store(DB_PATH);
   const now = Date.now();
   try {
